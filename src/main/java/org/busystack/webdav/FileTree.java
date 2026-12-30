@@ -226,15 +226,18 @@ class FileTree {
         """,stored.checksum(),ticket.object(),owner,stored.bytes())!=1)throw new DavException(409,null);
     db.update("UPDATE public.file_quota SET reserved=reserved-?,used=used+? WHERE owner_id=?",
         stored.bytes(),stored.bytes(),owner);
-    UUID id=ticket.node();
-    if(id==null)id=create(owner,target,false);
     String media="PUT".equals(r.getMethod())?r.getContentType():"application/octet-stream";
     if(media==null||media.length()>255||media.chars().anyMatch(Character::isISOControl))media="application/octet-stream";
+    return commitRevision(owner,target,ticket.object(),media);
+  }
+
+  private Publication commitRevision(UUID owner,Target target,UUID object,String media){
+    UUID id=target.node()==null?create(owner,target,false):target.node().id();
     var version=db.queryForObject("INSERT INTO public.file_versions(owner_id,node_id,object_id,media_type) VALUES (?,?,?,?) RETURNING id",
-        UUID.class,owner,id,ticket.object(),media);
+        UUID.class,owner,id,object,media);
     db.update("UPDATE public.file_nodes SET current_version=? WHERE id=?",version,id);
     change(target.parent(),target.name(),id,version);
-    return new Publication(ticket.node()==null,"\""+version+"\"");
+    return new Publication(target.node()==null,"\""+version+"\"");
   }
 
   private UUID create(UUID owner,Target target,boolean folder) {
@@ -264,8 +267,11 @@ class FileTree {
 
   @Scheduled(fixedDelay=60000)
   public void cleanup() {
+    db.update("DELETE FROM public.file_downloads WHERE expires_at<=now()");
     for(UUID key:db.queryForList("""
-        SELECT id FROM public.file_objects WHERE deadline<=now() ORDER BY deadline LIMIT 50
+        SELECT id FROM public.file_objects o WHERE deadline<=now()
+        AND NOT EXISTS(SELECT 1 FROM public.file_downloads d WHERE d.object_id=o.id)
+        ORDER BY deadline LIMIT 50
         """,UUID.class)){
       try {
         tx.executeWithoutResult(status->abandon(key));
@@ -276,6 +282,21 @@ class FileTree {
         org.slf4j.LoggerFactory.getLogger(FileTree.class).warn("Pending staging cleanup will retry");
       }
     }
+  }
+
+  record Download(Node node,UUID lease){}
+
+  Download download(UUID owner,List<String> path,HttpServletRequest request){
+    return inspect(owner,path,request,node->{
+      if(node.folder())throw new DavException(405,null);
+      UUID lease=db.queryForObject("INSERT INTO public.file_downloads(object_id) VALUES (?) RETURNING id",
+          UUID.class,node.blob());
+      return new Download(node,lease);
+    });
+  }
+
+  void finished(Download download){
+    db.update("DELETE FROM public.file_downloads WHERE id=?",download.lease());
   }
 
   <T> T inspect(UUID owner,List<String> path,HttpServletRequest r,java.util.function.Function<Node,T> read) {
@@ -548,7 +569,7 @@ class FileTree {
       Node item=db.queryForObject("""
           SELECT c.node_id AS id,c.parent_id,c.name,c.version_id IS NULL AS folder,
             COALESCE(c.folder_revision,0) AS revision,c.version_id AS current_version,c.dead,
-            v.created_at,v.media_type,v.object_id,b.bytes
+            v.created_at,v.media_type,v.object_id,COALESCE(b.bytes,v.purged_bytes) AS bytes
           FROM public.file_changes c LEFT JOIN public.file_versions v ON v.id=c.version_id
           LEFT JOIN public.file_objects b ON b.id=v.object_id
           WHERE c.parent_id=? AND c.name=? AND c.revision<=? ORDER BY c.revision DESC LIMIT 1
@@ -567,4 +588,127 @@ class FileTree {
   }
 
   static boolean partial(String token){return token.startsWith(PAGE);}
+  record Revision(UUID id,long bytes,String checksum,String mediaType,Instant created,boolean current){}
+  record Removed(UUID id,UUID parent,String name,boolean folder,Instant deleted){}
+  record Page<T>(List<T> items,Integer nextOffset){}
+
+  private <T> Page<T> page(List<T> entries,int offset){
+    boolean more=entries.size()>100;
+    return new Page<>(List.copyOf(entries.subList(0,Math.min(100,entries.size()))),more?offset+100:null);
+  }
+
+  Page<Revision> history(UUID owner,List<String> path,HttpServletRequest request,int offset){
+    return inspect(owner,path,request,node->{
+      if(node.folder())throw new DavException(409,null);
+      return page(db.query("""
+          SELECT v.id,b.bytes,b.checksum,v.media_type,v.created_at FROM public.file_versions v
+          JOIN public.file_objects b ON b.id=v.object_id WHERE v.node_id=? AND v.owner_id=?
+          ORDER BY v.created_at DESC,v.id LIMIT 101 OFFSET ?
+          """,(rs,i)->new Revision(rs.getObject(1,UUID.class),rs.getLong(2),rs.getString(3),
+              rs.getString(4),rs.getTimestamp(5).toInstant(),node.version().equals(rs.getObject(1,UUID.class))),
+          node.id(),owner,offset),offset);
+    });
+  }
+
+  Publication restore(UUID owner,List<String> path,UUID revision,HttpServletRequest request){
+    return tx.execute(status->{
+      var root=root(owner);
+      var target=lookup(root,path);
+      if(target.node()==null)throw new DavException(404,null);
+      checkPublication(root,target,path,request);
+      return restoreVersion(owner,target,revision);
+    });
+  }
+
+  private Publication restoreVersion(UUID owner,Target target,UUID revision){
+    requireCurrent(owner);
+    record Value(UUID id,long length,String media){}
+    var contents=db.query("""
+        SELECT o.id,o.bytes,v.media_type FROM public.file_versions v
+        JOIN public.file_objects o ON v.object_id=o.id
+        WHERE v.owner_id=? AND v.node_id=? AND v.id=? AND o.state='PUBLISHED'
+        """,(rs,n)->new Value(rs.getObject(1,UUID.class),rs.getLong(2),rs.getString(3)),
+        owner,target.node().id(),revision);
+    if(contents.isEmpty())throw new DavException(404,null);
+    var value=contents.getFirst();
+    if(db.update("UPDATE public.file_quota SET used=used+? WHERE owner_id=? AND ?<=quota-used-reserved",
+        value.length(),owner,value.length())!=1)throw new DavException(507,d("quota-not-exceeded"));
+    return commitRevision(owner,target,value.id(),value.media());
+  }
+
+  private Removed removed(ResultSet rs,int index)throws SQLException{
+    return new Removed(rs.getObject("id",UUID.class),rs.getObject("parent_id",UUID.class),
+        rs.getString("name"),rs.getBoolean("folder"),rs.getTimestamp("deleted_at").toInstant());
+  }
+
+  Page<Removed> trash(UUID owner,int offset){
+    return tx.execute(status->{
+      root(owner);
+      return page(db.query("""
+          SELECT * FROM public.file_nodes WHERE owner_id=? AND deleted_at IS NOT NULL
+          AND purged_at IS NULL ORDER BY deleted_at DESC,id LIMIT 101 OFFSET ?
+          """,this::removed,owner,offset),offset);
+    });
+  }
+
+  private Removed removed(UUID owner,UUID id){
+    var entries=db.query("""
+        SELECT * FROM public.file_nodes WHERE owner_id=? AND id=? AND deleted_at IS NOT NULL AND purged_at IS NULL
+        """,this::removed,owner,id);
+    if(entries.isEmpty())throw new DavException(404,null);
+    return entries.getFirst();
+  }
+
+  String recover(UUID owner,UUID id,HttpServletRequest request){
+    return tx.execute(status->{
+      var root=root(owner);
+      var deleted=removed(owner,id);
+      var parts=db.queryForList("""
+          WITH RECURSIVE ancestors AS (
+            SELECT id,parent_id,name,0 AS level FROM public.file_nodes WHERE id=? AND deleted_at IS NULL
+            UNION ALL SELECT n.id,n.parent_id,n.name,a.level+1 FROM public.file_nodes n
+              JOIN ancestors a ON a.parent_id=n.id WHERE n.deleted_at IS NULL
+          ) SELECT name FROM ancestors WHERE parent_id IS NOT NULL ORDER BY level DESC
+          """,String.class,deleted.parent());
+      var path=new ArrayList<>(parts);path.add(deleted.name());
+      var target=lookup(root,path);
+      if(!target.parent().id().equals(deleted.parent())||target.node()!=null)throw new DavException(409,null);
+      requireTokens(target.parent(),evaluate(root,path,request,null,true));
+      db.update("UPDATE public.file_nodes SET deleted_at=NULL WHERE id=?",id);
+      var restored=lookup(root,path);
+      verifyDepth(restored.node(),path);
+      if(deleted.folder())change(target.parent(),target.name(),id,null);
+      else restoreVersion(owner,restored,restored.node().version());
+      return href(path,deleted.folder());
+    });
+  }
+
+  void purge(UUID owner,UUID id){
+    tx.executeWithoutResult(status->{
+      root(owner);
+      removed(owner,id);
+      requireCurrent(owner);
+      // Retain only metadata required by already issued sync pages. Remove every
+      // byte reference from the purged subtree, including prior revisions.
+      long released=db.queryForObject("""
+          WITH RECURSIVE subtree(id) AS (
+            SELECT id FROM public.file_nodes WHERE id=?
+            UNION ALL SELECT n.id FROM public.file_nodes n JOIN subtree s ON n.parent_id=s.id
+          ), retired AS (
+            UPDATE public.file_nodes SET deleted_at=COALESCE(deleted_at,now()),purged_at=now(),
+              current_version=NULL,dead=NULL WHERE id IN (SELECT id FROM subtree) RETURNING id
+          ), dropped AS (
+            UPDATE public.file_versions v SET purged_bytes=b.bytes,object_id=NULL
+            FROM public.file_objects b WHERE b.id=v.object_id AND v.node_id IN (SELECT id FROM retired)
+            RETURNING v.purged_bytes
+          ) SELECT COALESCE(sum(purged_bytes),0) FROM dropped
+          """,Long.class,id);
+      db.update("UPDATE public.file_quota SET used=used-? WHERE owner_id=?",released,owner);
+      db.update("""
+          UPDATE public.file_objects b SET state='CLEANUP',deadline=now()
+          WHERE b.owner_id=? AND b.state='PUBLISHED'
+            AND NOT EXISTS(SELECT 1 FROM public.file_versions v WHERE v.object_id=b.id)
+          """,owner);
+    });
+  }
 }

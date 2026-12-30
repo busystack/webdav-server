@@ -291,4 +291,42 @@ class FileTreeIT {
     assertThat(deleted).contains("404 Not Found","/changes/b");
     assertThat(sync(token(deleted))).contains("/changes/c","uno");
   }
+  private HttpResponse<String> retention(String method,String path,String... headers)throws Exception{
+    var builder=HttpRequest.newBuilder(URI.create("https://127.0.0.1:"+port+"/team/api/v1"+path))
+        .header("Authorization",aliceAuth).method(method,HttpRequest.BodyPublishers.noBody());
+    if(headers.length>0)builder.headers(headers);
+    return http.send(builder.build(),HttpResponse.BodyHandlers.ofString());
+  }
+
+  @Test
+  void historyRestoreAndTrashPurgeKeepCopiesAlive()throws Exception{
+    String href="?href=/team/dav/note";
+    var one=sendAs("PUT","/note","old",aliceAuth);
+    String id=one.headers().firstValue("ETag").orElseThrow().replace("\"","");
+    var two=sendAs("PUT","/note","next",aliceAuth);
+    String restore="/history/"+id+"/restore"+href;
+    var history=retention("GET","/history"+href);
+    assertThat(history.statusCode()).isEqualTo(200);
+    assertThat(history.body()).contains(id,"checksum");
+    assertThat(retention("POST",restore,"If-Match","\"stale\"").statusCode()).isEqualTo(412);
+    var result=retention("POST",restore,"If-Match",two.headers().firstValue("ETag").orElseThrow());
+    assertThat(result.statusCode()).isEqualTo(204);
+    assertThat(result.headers().firstValue("ETag")).isNotEqualTo(one.headers().firstValue("ETag"));
+    assertThat(sendAs("GET","/note","",aliceAuth).body()).isEqualTo("old");
+    assertThat(sendAs("COPY","/note","",aliceAuth,"Destination","/team/dav/copy")
+        .statusCode()).isEqualTo(201);
+    assertThat(sendAs("DELETE","/note","",aliceAuth).statusCode()).isEqualTo(204);
+    var trash=retention("GET","/trash");
+    assertThat(trash.statusCode()).isEqualTo(200);
+    var tree=tools.jackson.databind.json.JsonMapper.builder().build().readTree(trash.body());
+    String item="/trash/"+tree.path("items").get(0).path("id").asString();
+    assertThat(retention("POST",item+"/restore").statusCode()).isEqualTo(201);
+    assertThat(sendAs("GET","/note","",aliceAuth).body()).isEqualTo("old");
+    assertThat(sendAs("DELETE","/note","",aliceAuth).statusCode()).isEqualTo(204);
+    assertThat(retention("DELETE",item).statusCode()).isEqualTo(204);
+    assertThat(retention("POST",item+"/restore").statusCode()).isEqualTo(404);
+    assertThat(sendAs("GET","/copy","",aliceAuth).body()).isEqualTo("old");
+    assertThat(jdbc.queryForObject("SELECT used FROM public.file_quota WHERE owner_id=?",Long.class,alice))
+        .isEqualTo(3);
+  }
 }

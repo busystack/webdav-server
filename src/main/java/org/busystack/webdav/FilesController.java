@@ -49,9 +49,9 @@ class FilesController {
           response.setHeader("ETag",posted.tag());
         }
         case "GET","HEAD" -> {
-          var node=tree.inspect(owner,path,request,item->item);
-          if(node.folder())throw new DavException(405,null);
-          stream(request,response,node);
+          var download=tree.download(owner,path,request);
+          try{stream(request,response,download.node());}
+          finally{tree.finished(download);}
         }
         case "COPY","MOVE" -> response.setStatus(tree.transfer(owner,path,request)?201:204);
         case "DELETE" -> {
