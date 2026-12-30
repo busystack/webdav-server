@@ -249,7 +249,7 @@ class FileTree {
         INSERT INTO public.file_changes(parent_id,revision,name,node_id,version_id,dead,folder_revision)
         VALUES (?,?,?,?,?,(SELECT dead FROM public.file_nodes WHERE id=?),
             (SELECT revision FROM public.file_nodes WHERE id=? AND folder))
-        """,parent.id(),revision,name,node,version,node,node,node);
+        """,parent.id(),revision,name,node,version,node,node);
   }
 
   void abandon(UUID key) {
