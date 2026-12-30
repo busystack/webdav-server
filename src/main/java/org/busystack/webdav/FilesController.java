@@ -1,0 +1,201 @@
+package org.busystack.webdav;
+
+import static org.busystack.dav.protocol.DavXml.*;
+
+import jakarta.servlet.http.HttpServletRequest;
+import jakarta.servlet.http.HttpServletResponse;
+import java.io.IOException;
+import java.time.Instant;
+import java.util.*;
+import javax.xml.namespace.QName;
+import org.busystack.dav.http.*;
+import org.busystack.dav.protocol.*;
+import org.springframework.security.core.Authentication;
+import org.springframework.stereotype.Controller;
+import org.springframework.web.bind.annotation.RequestMapping;
+import org.w3c.dom.Element;
+
+@Controller
+class FilesController {
+  private static final String METHODS="OPTIONS, GET, HEAD, PUT, DELETE, MKCOL, PROPFIND, LOCK, UNLOCK";
+  private final FileTree tree;
+  private final BlobStore blobs;
+
+  FilesController(FileTree tree,BlobStore blobs){this.tree=tree;this.blobs=blobs;}
+
+  @RequestMapping("/dav/**")
+  void handle(HttpServletRequest request,HttpServletResponse response,Authentication auth)throws IOException {
+    var owner=UUID.fromString(auth.getName());
+    try{
+      var path=tree.path(request.getRequestURI());
+      switch(request.getMethod()){
+        case "OPTIONS" -> response.setHeader("Allow",METHODS);
+        case "MKCOL" -> {
+          byte[] body=request.getInputStream().readNBytes(MAX_REQUEST+1);
+          if(body.length>0) {
+            var info=parse(body);
+            if(!is(info,DAV,"mkcol"))throw new DavException(415,null);
+            var props=required(required(info,DAV,"set"),DAV,"prop");
+            var type=required(props,DAV,"resourcetype");
+            if(children(props).size()!=1||children(type).size()!=1||child(type,DAV,"collection")==null)
+              throw new DavException(403,d("valid-resourcetype"));
+          }
+          tree.createFolder(owner,path,request);
+          response.setStatus(201);
+        }
+        case "PUT" -> {
+          var posted=tree.put(owner,path,request);
+          response.setStatus(posted.created()?201:204);
+          response.setHeader("ETag",posted.tag());
+        }
+        case "GET","HEAD" -> {
+          var node=tree.inspect(owner,path,request,item->item);
+          if(node.folder())throw new DavException(405,null);
+          stream(request,response,node);
+        }
+        case "DELETE" -> {
+          if(request.getHeader("Depth")!=null&&!"infinity".equals(request.getHeader("Depth")))
+            throw new DavException(400,null);
+          tree.delete(owner,path,request);response.setStatus(204);
+        }
+        case "LOCK" -> {
+          byte[] body=request.getInputStream().readNBytes(MAX_REQUEST+1);
+          var lock=tree.lock(owner,path,request,body);
+          var root=add(document(),d("prop"));
+          describeLock(add(root,d("lockdiscovery")),lock,tree.href(path,request.getRequestURI().endsWith("/")));
+          if(body.length>0)response.setHeader("Lock-Token","<"+lock.uri()+">");
+          xml(response,200,bytes(root.getOwnerDocument()));
+        }
+        case "UNLOCK" -> {tree.unlock(owner,path,request);response.setStatus(204);}
+        case "PROPFIND" -> {
+          byte[] body=request.getInputStream().readNBytes(MAX_REQUEST+1);
+          Element selection=body.length==0?null:parse(body);
+          if(selection!=null&&!is(selection,DAV,"propfind"))throw new DavException(400,null);
+          String depth=request.getHeader("Depth");
+          if(!"0".equals(depth)&&!"1".equals(depth))throw new DavException(403,d("propfind-finite-depth"));
+          byte[] data=tree.inspect(owner,path,request,node->{
+            var root=add(document(),d("multistatus"));
+            var quota=tree.quota(owner);
+            properties(root,node,path,selection,quota);
+            if(node.folder()&&depth.equals("1")){
+              for(var item:tree.childrenOf(node)){
+                var child=new ArrayList<>(path);child.add(item.name());
+                properties(root,item,child,selection,quota);
+              }
+            }
+            return bytes(root.getOwnerDocument());
+          });
+          xml(response,207,data);
+        }
+        default -> throw new DavException(405,null);
+      }
+    }catch(DavException failure){
+      if(failure.status()==405)response.setHeader("Allow",METHODS);
+      if(failure.condition()!=null){
+        var error=add(document(),d("error"));
+        add(error,failure.condition());
+        xml(response,failure.status(),bytes(error.getOwnerDocument()));
+      }else response.setStatus(failure.status());
+    }
+  }
+
+  private static void xml(HttpServletResponse response,int code,byte[] data)throws IOException{
+    response.setStatus(code);
+    response.setContentType("application/xml;charset=UTF-8");
+    response.setContentLengthLong(data.length);
+    response.getOutputStream().write(data);
+  }
+
+  private void stream(HttpServletRequest request,HttpServletResponse response,FileTree.Node node)throws IOException{
+    Instant modified=ModificationDates.effective(node.modified(),Instant.now());
+    response.setHeader("ETag",node.etag());
+    response.setHeader("Last-Modified",HttpDateValues.format(modified));
+    response.setHeader("Accept-Ranges","bytes");
+    response.setHeader("Content-Disposition","attachment");
+    if(HttpConditions.notModified(request,node.etag(),modified)){response.setStatus(304);return;}
+    long start=0,count=node.length();
+    boolean head=request.getMethod().equals("HEAD");
+    var range=request.getHeader("Range");
+    var gate=request.getHeader("If-Range");
+    if(!head&&range!=null&&range.startsWith("bytes=")&&!range.contains(",")
+        &&(gate==null||gate.equals(node.etag())||modified.equals(HttpDateValues.parse(request,"If-Range")))){
+      try{
+        String spec=range.substring(6);
+        if(!spec.matches("[0-9]*-[0-9]*"))throw new NumberFormatException();
+        var pair=spec.split("-",-1);
+        start=pair[0].isEmpty()?Math.max(0,count-Long.parseLong(pair[1])):Long.parseLong(pair[0]);
+        long end=pair[0].isEmpty()||pair[1].isEmpty()?count-1:Math.min(count-1,Long.parseLong(pair[1]));
+        if(start<0||start>end||start>=count)throw new NumberFormatException();
+        response.setStatus(206);
+        response.setHeader("Content-Range","bytes "+start+"-"+end+"/"+count);
+        count=end-start+1;
+      }catch(NumberFormatException invalid){
+        response.setStatus(416);response.setHeader("Content-Range","bytes */"+count);return;
+      }
+    }
+    response.setContentType(node.type());
+    response.setContentLengthLong(count);
+    if(!head)blobs.read(node.blob(),start,count,response.getOutputStream());
+  }
+
+  private void properties(Element root,FileTree.Node node,List<String> path,Element selection,FileTree.Quota quota){
+    var response=add(root,d("response"));
+    text(response,d("href"),tree.href(path,node.folder()));
+    var prop=selection==null?null:child(selection,DAV,"prop");
+    boolean names=selection!=null&&child(selection,DAV,"propname")!=null;
+    Set<QName> valid=new LinkedHashSet<>(List.of(d("resourcetype"),d("displayname"),
+        d("supportedlock"),d("lockdiscovery"),d("quota-used-bytes"),d("quota-available-bytes")));
+    if(!node.folder())valid.addAll(List.of(d("getcontentlength"),d("getcontenttype"),d("getlastmodified"),d("getetag")));
+    Set<QName> wanted=new LinkedHashSet<>();
+    if(prop!=null)for(var item:children(prop))wanted.add(name(item));
+    else{
+      wanted.addAll(valid);
+      if(!names)wanted.removeAll(Set.of(d("quota-used-bytes"),d("quota-available-bytes")));
+      var include=selection==null?null:child(selection,DAV,"include");
+      if(include!=null)for(var item:children(include))wanted.add(name(item));
+    }
+    for(boolean found:new boolean[]{true,false}){
+      var keys=wanted.stream().filter(k->valid.contains(k)==found).toList();
+      if(keys.isEmpty()&&(!wanted.isEmpty()||!found))continue;
+      var status=add(response,d("propstat"));var values=add(status,d("prop"));
+      for(var key:keys){
+        if(!found||names){add(values,key);continue;}
+        switch(key.getLocalPart()){
+          case "displayname" -> text(values,key,path.isEmpty()?"Files":node.name());
+          case "resourcetype" -> {var type=add(values,key);if(node.folder())add(type,d("collection"));}
+          case "getetag" -> text(values,key,node.etag());
+          case "getcontentlength" -> text(values,key,Long.toString(node.length()));
+          case "getcontenttype" -> text(values,key,node.type());
+          case "getlastmodified" -> text(values,key,HttpDateValues.format(node.modified()));
+          case "quota-used-bytes" -> text(values,key,Long.toString(quota.used()+quota.reserved()));
+          case "quota-available-bytes" -> text(values,key,Long.toString(quota.maximum()-quota.used()-quota.reserved()));
+          case "supportedlock" -> {
+            var supported=add(values,key);
+            for(String scope:List.of("shared","exclusive")){
+              var type=add(supported,d("lockentry"));
+              add(add(type,d("lockscope")),d(scope));
+              add(add(type,d("locktype")),d("write"));
+            }
+          }
+          case "lockdiscovery" -> {
+            var discovery=add(values,key);
+            for(var lock:tree.locks(node))describeLock(discovery,lock,tree.href(path,node.folder()));
+          }
+          default -> throw new IllegalStateException();
+        }
+      }
+      text(status,d("status"),found?"HTTP/1.1 200 OK":"HTTP/1.1 404 Not Found");
+    }
+  }
+
+  private static void describeLock(Element discovery,FileTree.Lock lock,String href){
+    var active=add(discovery,d("activelock"));
+    add(add(active,d("locktype")),d("write"));
+    add(add(active,d("lockscope")),d(lock.shared()?"shared":"exclusive"));
+    text(active,d("depth"),lock.recursive()?"infinity":"0");
+    if(lock.owner()!=null)appendCopy(active,parse(lock.owner()));
+    text(active,d("timeout"),"Second-"+Math.max(0,lock.expires().getEpochSecond()-Instant.now().getEpochSecond()));
+    text(add(active,d("locktoken")),d("href"),lock.uri());
+    text(add(active,d("lockroot")),d("href"),href);
+  }
+}

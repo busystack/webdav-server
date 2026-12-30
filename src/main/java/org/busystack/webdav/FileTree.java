@@ -1,0 +1,369 @@
+package org.busystack.webdav;
+
+import static org.busystack.dav.protocol.DavXml.*;
+
+import jakarta.servlet.http.HttpServletRequest;
+import java.io.*;
+import java.net.URI;
+import java.nio.charset.StandardCharsets;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.time.Instant;
+import java.util.*;
+import org.busystack.dav.account.AccountService;
+import org.busystack.dav.config.DeploymentProperties;
+import org.busystack.dav.http.*;
+import org.busystack.dav.protocol.*;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.scheduling.annotation.Scheduled;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.support.TransactionTemplate;
+
+@Service
+class FileTree {
+  record Node(UUID id,UUID parent,String name,boolean folder,long revision,UUID version,
+              UUID blob,long length,String type,Instant modified) {
+    String etag(){return version==null?null:"\""+version+"\"";}
+    String token(){return "urn:uuid:"+id+":"+revision;}
+  }
+  record Target(Node parent,Node node,String name){}
+  record Ticket(UUID object, UUID parent,UUID node,UUID version){}
+  record Publication(boolean created,String tag){}
+  record Quota(long used,long reserved,long maximum){}
+  record Lock(UUID token,UUID root,boolean shared,boolean recursive,Instant expires,byte[] owner) {
+    String uri(){return "urn:uuid:"+token;}
+  }
+
+  private static final String SELECT="""
+      SELECT n.*,v.created_at,v.media_type,v.object_id,b.bytes
+      FROM public.file_nodes n LEFT JOIN public.file_versions v ON v.id=n.current_version
+      LEFT JOIN public.file_objects b ON b.id=v.object_id WHERE n.deleted_at IS NULL AND
+      """;
+  private final JdbcTemplate db;
+  private final TransactionTemplate tx;
+  private final DeploymentProperties deployment;
+  private final AccountService accounts;
+  private final BlobStore blobs;
+  private final long initialQuota;
+
+  FileTree(JdbcTemplate db,TransactionTemplate tx,DeploymentProperties deployment,
+      AccountService accounts,BlobStore blobs,@Value("${busystack.quota-bytes:68719476736}") long quota){
+    this.db=db;this.tx=tx;this.deployment=deployment;this.accounts=accounts;this.blobs=blobs;
+    this.initialQuota=quota;
+  }
+
+  String href(List<String> path,boolean folder) {
+    return deployment.davRoot()+String.join("/",path.stream().map(DavUris::encode).toList())+
+        (folder&&!path.isEmpty()?"/":"");
+  }
+
+  List<String> path(String href) {
+    String raw=DavUris.rawPath(href,deployment.publicBaseUrl());
+    String mount=URI.create(deployment.davRoot()).getRawPath();
+    if (raw.equals(mount)||raw.equals(mount.substring(0,mount.length()-1)))return List.of();
+    if(!raw.startsWith(mount))throw new DavException(403,null);
+    if(raw.length()>8192)throw new DavException(414,null);
+    raw=raw.substring(mount.length());
+    if(raw.endsWith("/"))raw=raw.substring(0,raw.length()-1);
+    var parts=Arrays.stream(raw.split("/",-1)).map(DavUris::decode).toList();
+    if(parts.size()>128||parts.stream().anyMatch(x->x.isBlank()||x.getBytes(StandardCharsets.UTF_8).length>255))
+      throw new DavException(414,null);
+    return parts;
+  }
+
+  private Node row(ResultSet rs,int index)throws SQLException {
+    var created=rs.getTimestamp("created_at");
+    return new Node(rs.getObject("id",UUID.class),rs.getObject("parent_id",UUID.class),
+        rs.getString("name"),rs.getBoolean("folder"),rs.getLong("revision"),
+        rs.getObject("current_version",UUID.class),rs.getObject("object_id",UUID.class),
+        rs.getLong("bytes"),rs.getString("media_type"),created==null?null:created.toInstant());
+  }
+
+  private Node root(UUID user) {
+    if(db.queryForList("SELECT id FROM public.accounts WHERE id=? AND enabled FOR UPDATE",UUID.class,user).isEmpty()
+        || !accounts.isClientAccessCurrent(user))throw new DavException(403,null);
+    db.update("INSERT INTO public.file_quota(owner_id,quota) VALUES (?,?) ON CONFLICT DO NOTHING",user,initialQuota);
+    db.update("INSERT INTO public.file_nodes(owner_id,name,folder) VALUES (?,'',true) ON CONFLICT DO NOTHING",user);
+    return db.queryForObject(SELECT+" n.owner_id=? AND n.parent_id IS NULL",this::row,user);
+  }
+
+  private Target lookup(Node root,List<String> path) {
+    Node parent=null,current=root;
+    for(String segment:path){
+      if(current==null||!current.folder())throw new DavException(409,null);
+      parent=current;
+      var found=db.query(SELECT+" n.parent_id=? AND n.name=?",this::row,parent.id(),segment);
+      current=found.isEmpty()?null:found.getFirst();
+    }
+    return new Target(parent,current,path.isEmpty()?"":path.getLast());
+  }
+
+  Quota quota(UUID owner) {
+    return db.queryForObject("SELECT used,reserved,quota FROM public.file_quota WHERE owner_id=?",
+        (rs,row)->new Quota(rs.getLong(1),rs.getLong(2),rs.getLong(3)),owner);
+  }
+
+  List<Node> childrenOf(Node node) {
+    var data=db.query(SELECT+" n.parent_id=? ORDER BY n.name LIMIT 2001",this::row,node.id());
+    if(data.size()>2000)throw new DavException(507,d("number-of-matches-within-limits"));
+    return data;
+  }
+
+  List<Lock> locks(Node node) {
+    if(node==null)return List.of();
+    return db.query("""
+        WITH RECURSIVE ancestors AS (
+          SELECT id,parent_id FROM public.file_nodes WHERE id=?
+          UNION ALL SELECT n.id,n.parent_id FROM public.file_nodes n JOIN ancestors a ON a.parent_id=n.id
+        )
+        SELECT l.* FROM public.file_locks l JOIN ancestors a ON l.root_id=a.id
+        WHERE l.expires_at>clock_timestamp() AND (l.recursive OR l.root_id=?)
+        """,(rs,row)->new Lock(rs.getObject("token",UUID.class),rs.getObject("root_id",UUID.class),
+          rs.getBoolean("shared"),rs.getBoolean("recursive"),rs.getTimestamp("expires_at").toInstant(),
+          rs.getBytes("owner_xml")),node.id(),node.id());
+  }
+
+  private Set<String> evaluate(Node root,List<String> path,HttpServletRequest r,Node node,boolean mutation) {
+    var inputs=Collections.list(r.getHeaders("If"));
+    Set<String> tokens=Set.of();
+    if(!inputs.isEmpty()){
+      var condition=DavIf.parse(String.join(" ",inputs),r.getRequestURI(),this::path);
+      if(!condition.matchesStates(target->{
+        Node item=lookup(root,target).node();
+        if(item==null)return DavIf.ResourceState.ABSENT;
+        var states=new HashSet<String>();
+        locks(item).forEach(lock->states.add(lock.uri()));
+        if(item.folder())states.add(item.token());
+        return new DavIf.ResourceState(item.etag(),states);
+      }))throw new DavException(412,null);
+      tokens=condition.submittedTokens();
+    }
+    if(mutation)HttpConditions.write(r).check(node==null?null:node.etag(),node!=null,node==null?null:node.modified());
+    return tokens;
+  }
+
+  private void requireTokens(Node node,Set<String> tokens) {
+    var active=locks(node);
+    if(!active.isEmpty()&&active.stream().noneMatch(lock->tokens.contains(lock.uri())))
+      throw new DavException(423,d("lock-token-submitted"));
+  }
+
+  private void checkPublication(Node root,Target target,List<String> path,HttpServletRequest r) {
+    if(target.parent()==null||r.getRequestURI().endsWith("/")||target.node()!=null&&target.node().folder())
+      throw new DavException(409,null);
+    var tokens=evaluate(root,path,r,target.node(),true);
+    requireTokens(target.node()==null?target.parent():target.node(),tokens);
+  }
+
+  private void reserve(UUID owner,long length) {
+    if(length<0||db.update("""
+        UPDATE public.file_quota SET reserved=reserved+? WHERE owner_id=? AND ?<=quota-used-reserved
+        """,length,owner,length)!=1)throw new DavException(507,d("quota-not-exceeded"));
+  }
+
+  private Ticket prepare(UUID owner,List<String> path,HttpServletRequest r,long length){
+    Node root=root(owner);
+    Target target=lookup(root,path);
+    checkPublication(root,target,path,r);
+    reserve(owner,length);
+    UUID key=UUID.randomUUID();
+    db.update("INSERT INTO public.file_objects(id,owner_id,bytes,state,deadline) VALUES (?,?,?,'STAGING',now()+interval '1 day')",
+        key,owner,length);
+    return new Ticket(key,target.parent().id(),target.node()==null?null:target.node().id(),
+        target.node()==null?null:target.node().version());
+  }
+
+  Publication put(UUID owner,List<String> path,HttpServletRequest r)throws IOException {
+    long length=r.getContentLengthLong();
+    Ticket ticket=tx.execute(t->prepare(owner,path,r,Math.max(0,length)));
+    try{
+      InputStream stream=r.getInputStream();
+      if(length<0)stream=new FilterInputStream(stream){
+        @Override public int read(byte[] buf,int offset,int amount)throws IOException{
+          int n=super.read(buf,offset,amount);
+          if(n>0)tx.executeWithoutResult(status->{
+            reserve(owner,n);
+            if(db.update("UPDATE public.file_objects SET bytes=bytes+? WHERE id=? AND state='STAGING'",
+                n,ticket.object())!=1)throw new DavException(409,null);
+          });
+          return n;
+        }
+        @Override public int read()throws IOException{
+          var one=new byte[1];
+          return read(one,0,1)<0?-1:one[0]&255;
+        }
+      };
+      var stored=blobs.write(ticket.object(),stream,length);
+      return tx.execute(status->publish(owner,path,r,ticket,stored));
+    }catch(IOException|RuntimeException failure){
+      tx.executeWithoutResult(status->abandon(ticket.object()));
+      throw failure;
+    }
+  }
+
+  private Publication publish(UUID owner,List<String> path,HttpServletRequest r,Ticket ticket,BlobStore.Stored stored){
+    var root=root(owner);
+    Target target=lookup(root,path);
+    checkPublication(root,target,path,r);
+    if(!ticket.parent().equals(target.parent().id())
+        ||!Objects.equals(ticket.node(),target.node()==null?null:target.node().id())
+        ||!Objects.equals(ticket.version(),target.node()==null?null:target.node().version()))
+      throw new DavException(412,null);
+    if(db.update("""
+        UPDATE public.file_objects SET state='PUBLISHED',checksum=?,deadline=NULL
+        WHERE id=? AND owner_id=? AND bytes=? AND state='STAGING' AND deadline>now()
+        """,stored.checksum(),ticket.object(),owner,stored.bytes())!=1)throw new DavException(409,null);
+    db.update("UPDATE public.file_quota SET reserved=reserved-?,used=used+? WHERE owner_id=?",
+        stored.bytes(),stored.bytes(),owner);
+    UUID id=ticket.node();
+    if(id==null)id=create(owner,target,false);
+    String media=r.getContentType();
+    if(media==null||media.length()>255||media.chars().anyMatch(Character::isISOControl))media="application/octet-stream";
+    var version=db.queryForObject("INSERT INTO public.file_versions(owner_id,node_id,object_id,media_type) VALUES (?,?,?,?) RETURNING id",
+        UUID.class,owner,id,ticket.object(),media);
+    db.update("UPDATE public.file_nodes SET current_version=? WHERE id=?",version,id);
+    change(target.parent(),target.name(),id,version);
+    return new Publication(ticket.node()==null,"\""+version+"\"");
+  }
+
+  private UUID create(UUID owner,Target target,boolean folder) {
+    return db.queryForObject("INSERT INTO public.file_nodes(owner_id,parent_id,name,folder) VALUES (?,?,?,?) RETURNING id",
+        UUID.class,owner,target.parent().id(),target.name(),folder);
+  }
+
+  private void change(Node parent,String name,UUID node,UUID version) {
+    var revision=db.queryForObject("UPDATE public.file_nodes SET revision=revision+1 WHERE id=? RETURNING revision",
+        Long.class,parent.id());
+    db.update("INSERT INTO public.file_changes(parent_id,revision,name,node_id,version_id) VALUES (?,?,?,?,?)",
+        parent.id(),revision,name,node,version);
+  }
+
+  private void abandon(UUID key) {
+    db.update("""
+        WITH abandoned AS (
+          UPDATE public.file_objects SET state='CLEANUP',deadline=now()
+          WHERE id=? AND state='STAGING' RETURNING owner_id,bytes
+        )
+        UPDATE public.file_quota q SET reserved=reserved-a.bytes FROM abandoned a WHERE a.owner_id=q.owner_id
+        """,key);
+  }
+
+  @Scheduled(fixedDelay=60000)
+  public void cleanup() {
+    for(UUID key:db.queryForList("""
+        SELECT id FROM public.file_objects WHERE deadline<=now() ORDER BY deadline LIMIT 50
+        """,UUID.class)){
+      try {
+        tx.executeWithoutResult(status->abandon(key));
+        if (db.queryForList("SELECT id FROM public.file_objects WHERE id=? AND state='CLEANUP'",UUID.class,key).isEmpty())continue;
+        blobs.remove(key);
+        db.update("DELETE FROM public.file_objects WHERE id=? AND state='CLEANUP'",key);
+      } catch(IOException|RuntimeException unavailable) {
+        org.slf4j.LoggerFactory.getLogger(FileTree.class).warn("Pending staging cleanup will retry");
+      }
+    }
+  }
+
+  <T> T inspect(UUID owner,List<String> path,HttpServletRequest r,java.util.function.Function<Node,T> read) {
+    return tx.execute(status->{
+      var root=root(owner);var item=lookup(root,path).node();
+      if(item==null)throw new DavException(404,null);
+      evaluate(root,path,r,item,false);
+      return read.apply(item);
+    });
+  }
+
+  void createFolder(UUID owner,List<String> path,HttpServletRequest r) {
+    tx.executeWithoutResult(status->{
+      var root=root(owner);var target=lookup(root,path);
+      var tokens=evaluate(root,path,r,target.node(),true);
+      if(target.node()!=null)throw new DavException(405,d("resource-must-be-null"));
+      requireTokens(target.parent(),tokens);
+      var id=create(owner,target,true);
+      change(target.parent(),target.name(),id,null);
+    });
+  }
+
+  void delete(UUID owner,List<String> path,HttpServletRequest r){
+    tx.executeWithoutResult(status->{
+      var root=root(owner);var target=lookup(root,path);
+      var node=target.node();
+      if(node==null)throw new DavException(404,null);
+      if(target.parent()==null)throw new DavException(403,null);
+      var tokens=evaluate(root,path,r,node,true);
+      requireTokens(node,tokens);
+      requireTokens(target.parent(),tokens);
+      if(node.folder()){
+        var active=db.queryForList("""
+            WITH RECURSIVE subtree(id) AS (
+              SELECT id FROM public.file_nodes WHERE parent_id=? AND deleted_at IS NULL
+              UNION ALL SELECT n.id FROM public.file_nodes n JOIN subtree s ON n.parent_id=s.id WHERE n.deleted_at IS NULL
+            )
+            SELECT DISTINCT l.root_id FROM public.file_locks l JOIN subtree s ON s.id=l.root_id
+            WHERE l.expires_at>now()
+            """,UUID.class,node.id());
+        for(var id:active)requireTokens(db.queryForObject(SELECT+" n.id=?",this::row,id),tokens);
+      }
+      db.update("UPDATE public.file_nodes SET deleted_at=clock_timestamp() WHERE id=?",node.id());
+      db.update("""
+          WITH RECURSIVE subtree(id) AS (
+            SELECT id FROM public.file_nodes WHERE id=?
+            UNION ALL SELECT n.id FROM public.file_nodes n JOIN subtree s ON n.parent_id=s.id
+          ) DELETE FROM public.file_locks WHERE root_id IN (SELECT id FROM subtree)
+          """,node.id());
+      change(target.parent(),target.name(),null,null);
+    });
+  }
+
+  Lock lock(UUID owner,List<String> path,HttpServletRequest r,byte[] body){
+    return tx.execute(status->{
+      var root=root(owner);var target=lookup(root,path);var node=target.node();
+      var tokens=evaluate(root,path,r,node,true);
+      db.update("DELETE FROM public.file_locks WHERE expires_at<=now()");
+      if(body.length==0){
+        if(node==null||tokens.size()!=1)throw new DavException(412,null);
+        var lock=locks(node).stream().filter(l->tokens.contains(l.uri())&&l.root().equals(node.id()))
+            .findFirst().orElseThrow(()->new DavException(412,null));
+        db.update("UPDATE public.file_locks SET expires_at=now()+interval '10 minutes' WHERE token=? AND holder=?",lock.token(),owner);
+        return locks(node).stream().filter(l->l.token().equals(lock.token())).findFirst().orElseThrow();
+      }
+      var info=parse(body);
+      if(!is(info,DAV,"lockinfo"))throw new DavException(400,null);
+      required(required(info,DAV,"locktype"),DAV,"write");
+      var scope=required(info,DAV,"lockscope");
+      boolean shared=child(scope,DAV,"shared")!=null;
+      if(shared==(child(scope,DAV,"exclusive")!=null))throw new DavException(400,null);
+      var holder=child(info,DAV,"owner");
+      String depth=r.getHeader("Depth");
+      if(depth!=null&&!depth.equals("0")&&!depth.equals("infinity"))throw new DavException(400,null);
+      boolean recursive=!"0".equals(depth);
+      if(node==null)throw new DavException(409,null);
+      if(locks(node).stream().anyMatch(existing->!existing.shared()||!shared))throw new DavException(423,d("no-conflicting-lock"));
+      if(recursive&&node.folder()&&Boolean.TRUE.equals(db.queryForObject("""
+          WITH RECURSIVE subtree(id) AS (
+            SELECT id FROM public.file_nodes WHERE parent_id=? AND deleted_at IS NULL
+            UNION ALL SELECT n.id FROM public.file_nodes n JOIN subtree s ON n.parent_id=s.id WHERE n.deleted_at IS NULL
+          ) SELECT EXISTS(SELECT 1 FROM public.file_locks l JOIN subtree s ON s.id=l.root_id
+            WHERE l.expires_at>now() AND (NOT l.shared OR NOT ?))
+          """,Boolean.class,node.id(),shared)))throw new DavException(423,d("no-conflicting-lock"));
+      var token=db.queryForObject("""
+          INSERT INTO public.file_locks(root_id,holder,owner_xml,shared,recursive,expires_at)
+          VALUES (?,?,?,?,?,now()+interval '10 minutes') RETURNING token
+          """,UUID.class,node.id(),owner,holder==null?null:propertyBytes(holder),shared,recursive);
+      return locks(node).stream().filter(l->l.token().equals(token)).findFirst().orElseThrow();
+    });
+  }
+
+  void unlock(UUID owner,List<String> path,HttpServletRequest r) {
+    tx.executeWithoutResult(status->{
+      var node=lookup(root(owner),path).node();
+      String header=r.getHeader("Lock-Token");
+      if(header==null||!header.startsWith("<")||!header.endsWith(">"))throw new DavException(400,null);
+      var lock=locks(node).stream().filter(l->header.equals("<"+l.uri()+">")).findFirst()
+          .orElseThrow(()->new DavException(409,d("lock-token-matches-request-uri")));
+      if(db.update("DELETE FROM public.file_locks WHERE holder=? AND token=?",owner,lock.token())!=1)
+        throw new DavException(403,null);
+    });
+  }
+}

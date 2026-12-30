@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+set -euo pipefail
+read -r name version < <(python3 - <<'PY'
+import re, xml.etree.ElementTree as ET
+root=ET.parse('pom.xml').getroot()
+name=root.findtext('{*}artifactId')
+version=root.findtext('{*}version')
+assert name=='webdav-server' and re.fullmatch(r'\d+\.\d+\.\d+',version)
+print(name,version)
+PY
+)
+revision=$(git rev-parse HEAD)
+test -z "$(git status --porcelain --untracked-files=normal)"
+jar="$name-$version.jar"
+out=target/distribution
+build=$(mktemp -d)
+trap 'rm -rf "$build"' EXIT
+mkdir -p "$out/scripts"
+cp "target/$jar" "$build/application.jar"
+cp Dockerfile LICENSE NOTICE THIRD-PARTY-NOTICES "$build/"
+image="busystack/$name:$version-${revision:0:12}"
+docker build --build-arg "APPLICATION_VERSION=$version" --build-arg "SOURCE_REVISION=$revision" -t "$image" "$build"
+test "$(docker inspect --format '{{.Config.User}}' "$image")" = "10001:10001"
+test "$(docker inspect --format '{{index .Config.Labels "org.opencontainers.image.version"}}' "$image")" = "$version"
+test "$(docker run --rm --entrypoint sha256sum "$image" application.jar | cut -d' ' -f1)" = "$(sha256sum "target/$jar" | cut -d' ' -f1)"
+docker save "$image" | gzip -n > "$out/image.tar.gz"
+cp "target/$jar" compose.yaml README.md LICENSE NOTICE THIRD-PARTY-NOTICES "$out/"
+cp scripts/init-db.sh "$out/scripts/"
+cp target/classes/META-INF/sbom/application.cdx.json "$out/"
+echo "BUSYSTACK_APPLICATION_IMAGE=$image" > "$out/image.env"
+docker inspect --format '{{.Id}}' "$image" > "$out/image.id"
+echo "$revision" > "$out/SOURCE"
+(cd "$out" && sha256sum "$jar" image.* compose.yaml scripts/init-db.sh README.md LICENSE NOTICE THIRD-PARTY-NOTICES SOURCE application.cdx.json > SHA256SUMS)
