@@ -22,7 +22,7 @@ jobs:
           bash scripts/verify-storage.sh
           cd "$BUSYSTACK_DAV_CACHE"
           sha256sum --check <<'EXPECTED'
-          90358fd812642eba8d8edf50c73373d7ac6c55d9579bfbb5bb90ba16e8a80828  org/busystack/dav-server-common/0.1.0/dav-server-common-0.1.0.jar
+          e5cc053e87538f12f74ea85e823de3add64ec9540e0fe06be4d95383c02a65d2  org/busystack/dav-server-common/0.1.0/dav-server-common-0.1.0.jar
           3afd8f29bff976a00bc9d429814308dfa0e5dcf5a6a07cc9b4c6f1bb21e0e3c1  org/busystack/dav-server-common/0.1.0/dav-server-common-0.1.0.pom
           EXPECTED
       - name: Package verified JAR and image

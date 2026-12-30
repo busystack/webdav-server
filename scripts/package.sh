@@ -16,7 +16,7 @@ out=target/distribution
 build=$(mktemp -d)
 trap 'rm -rf "$build"' EXIT
 mkdir -p "$out/scripts"
-cp "target/$jar" "$build/application.jar"
+install -m 0444 "target/$jar" "$build/application.jar"
 cp Dockerfile LICENSE NOTICE THIRD-PARTY-NOTICES "$build/"
 image="busystack/$name:$version-${revision:0:12}"
 docker build --build-arg "APPLICATION_VERSION=$version" --build-arg "SOURCE_REVISION=$revision" -t "$image" "$build"
