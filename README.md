@@ -9,7 +9,7 @@ Use Temurin 25, Docker and the checked-in Maven wrapper. The GitHub workflow
 verifies the candidate archive, source and Maven hashes in scripts/stage-common.sh.
 For a local prepublication build, extract that verified Maven archive to an
 empty directory and export its absolute path as BUSYSTACK_DAV_STAGE. Use
-`./mvnw -Dmaven.repo.local="$(mktemp -d)" clean verify`, then run
+`MAVEN_OPTS="-Dmaven.repo.local=$(mktemp -d)" bash scripts/verify-storage.sh`, then run
 `bash scripts/package.sh` in a clean checkout. A release build requires
 published common coordinates with the staging variable unset.
 
@@ -88,3 +88,20 @@ docker compose run --rm -v /private/password:/run/recovery:ro initialization \
 
 Re-enroll passkeys and issue new application credentials. Keep externally
 managed accounts disabled until their identity binding has been reverified.
+
+## Object storage qualification
+
+Run scripts/verify-storage.sh with Docker, AWS CLI v2, OpenSSL and the staged
+library configured. It creates two private volumes and a loopback-only
+dxflrs/garage:v2.6.0@sha256:4b5a318fc9fe2fbec5d3af590eeafe05d83492e6411266fa0b9e215c20264013 container.
+The script generates ephemeral credentials, verifies bucket access, runs both
+backend fixtures, restarts Garage and checks for retained keys and leaked
+multipart uploads. It disposes of the container and volumes on exit.
+
+The S3 client uses path-style requests and SDK credentials. It requires
+CreateMultipartUpload, UploadPart, CompleteMultipartUpload, AbortMultipartUpload,
+PutObject for zero bytes, GetObject with ranges and DeleteObject. Each upload
+is read back to check its byte length and SHA-256 digest. The HTTP entity tag
+comes from the revision UUID. The current filesystem backup scripts cannot
+back up a bucket. Keep object storage in qualification until its recovery
+and maintenance procedures are verified.
