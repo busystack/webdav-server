@@ -24,14 +24,28 @@ if [[ "$table_count" != 0 ]]; then
   printf 'Restore target is not empty. Use an isolated, newly initialized database; this script does not delete existing data.\n' >&2
   exit 2
 fi
-test "${BUSYSTACK_STORAGE:-filesystem}" = filesystem
+backend=${BUSYSTACK_STORAGE:-filesystem}
+# Resolve the actual application profile without logging the generated Compose configuration.
+docker compose config --format json | python3 -c '
+import json, os, sys
+service=json.load(sys.stdin)["services"]["application"].get("environment", {})
+if service.get("BUSYSTACK_STORAGE","filesystem") != sys.argv[1]:
+    sys.exit("Select the same storage backend in Compose and the operator environment")
+if sys.argv[1]=="s3" and service.get("BUSYSTACK_S3_BUCKET") != os.environ["BUSYSTACK_S3_BUCKET"]:
+    sys.exit("Check the configured private bucket")
+' "$backend"
+[[ "$backend" =~ ^(filesystem|s3)$ ]]
 (cd "$archive_directory" && sha256sum --check --status "$archive_filename.blobs.sha256")
+if [[ "$backend" == s3 ]]; then
+  python3 scripts/s3-snapshot.py preflight "$archive.blobs"
+else
 docker compose run -T --rm --no-deps --entrypoint bash application -ec '
   cd /var/lib/busystack
   test -z "$(find . -mindepth 1 -print -quit)"
   tar --no-same-owner -xf -
   sync
 ' < "$archive.blobs"
+fi
 docker compose exec -T database pg_restore --username postgres --role busystack --dbname busystack --exit-on-error --single-transaction --no-owner --no-acl < "$archive"
 docker compose exec -T database psql --username postgres --dbname busystack --no-psqlrc --set ON_ERROR_STOP=1 --single-transaction <<'SQL'
 DO $recovery$
@@ -46,6 +60,7 @@ BEGIN
   END IF;
   DELETE FROM public.file_downloads;
   DELETE FROM public.file_pages;
+  DELETE FROM public.file_shared_tokens;
   DELETE FROM public.file_locks;
   DELETE FROM public.file_uploads;
   UPDATE public.file_objects SET state='CLEANUP',deadline=now() WHERE state='STAGING';
@@ -94,6 +109,9 @@ END;
 $recovery$;
 SQL
 # Compare every retained blob to PostgreSQL before permitting the service to start.
+if [[ "$backend" == s3 ]]; then
+  python3 scripts/s3-snapshot.py restore "$archive.blobs"
+else
 docker compose exec -T database psql --username postgres --dbname busystack --no-psqlrc --tuples-only --no-align --set ON_ERROR_STOP=1 --command "SELECT checksum || '  ' || id FROM file_objects WHERE state='PUBLISHED'" |
   docker compose run -T --rm --no-deps --entrypoint bash application -ec '
     cd /var/lib/busystack
@@ -101,5 +119,6 @@ docker compose exec -T database psql --username postgres --dbname busystack --no
       [[ $item =~ ^[0-9a-f]{64}[[:space:]]{2}[0-9a-f-]{36}$ ]]
       sha256sum --check --status <<< "$item"
     done'
+fi
 printf 'Restored database, disabled all accounts, changed recovery epoch, removed DAV credentials, passkeys and OAuth grants, and revoked refresh families.\n'
 printf 'Keep every application instance stopped. Verify each user identity, then use the documented local or external offline account-recovery command to enable only that verified account. Later schemas require a reviewed recovery procedure.\n'

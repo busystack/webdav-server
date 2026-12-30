@@ -71,7 +71,20 @@ including other hosts. Leave the private database running. In the deployment
 directory run `bash scripts/backup.sh /private/backup` with a new path.
 Protect the archive, the matching .blobs archive, checksums, configuration and original secrets
 together. Resume the source with `docker compose up -d --wait`.
-This procedure requires the Compose filesystem volume. It does not back up an S3 bucket.
+The default procedure requires the Compose filesystem volume. For a private
+S3 bucket export BUSYSTACK_STORAGE=s3, BUSYSTACK_S3_ENDPOINT,
+BUSYSTACK_S3_REGION and BUSYSTACK_S3_BUCKET in the operator shell. The host
+endpoint must address the same storage as the service. Use Python 3.11 or
+newer and AWS CLI v2 with a private credential profile. Export needs GetObject
+on the retained object keys. Restore requires ListBucket, PutObject and
+GetObject, including permission to complete multipart transfers. Use an
+isolated empty bucket with no other writers and a fresh database. Use the
+same storage mode for backup and restore. The exported .blobs file contains
+published objects in database UUID order. Keep temporary disk space for one
+full object in addition to both archives. The scripts fail on missing or
+mismatched bytes. On failure leave the service stopped and retry with a new
+isolated target. The scripts remove unfinished uploads, tokens and locks
+during restoration. Retained versions and trash survive.
 
 Restore trusted backups only. Create an isolated project with fresh volumes,
 the same image and configuration, and a separate loopback port. Keep the
@@ -105,9 +118,11 @@ The S3 client uses path-style requests and SDK credentials. It requires
 CreateMultipartUpload, UploadPart, CompleteMultipartUpload, AbortMultipartUpload,
 PutObject for zero bytes, GetObject with ranges and DeleteObject. Each upload
 is read back to check its byte length and SHA-256 digest. The HTTP entity tag
-comes from the revision UUID. The current filesystem backup scripts cannot
-back up a bucket. Keep object storage in qualification until its recovery
-and maintenance procedures are verified.
+comes from the revision UUID. Run `bash scripts/verify-storage.sh --verify-package` after packaging
+to check recovery using two fresh Garage instances with independent data
+and metadata volumes. This fixture uses an active and a retained file
+version, a group grant and a dead property. It checks refusal of a
+nonempty target, exact restored values and SHA-256 readback.
 
 ## Resumable transfer
 

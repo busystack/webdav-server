@@ -5,8 +5,11 @@ umask 077
 image=dxflrs/garage:v2.6.0@sha256:4b5a318fc9fe2fbec5d3af590eeafe05d83492e6411266fa0b9e215c20264013
 dir=$(mktemp -d)
 name=garage-$(openssl rand -hex 10)
+source_name=$name
 cleanup() {
-  docker rm -f "$name" >/dev/null 2>&1 || true
+  name=$source_name
+  docker rm -f "$name" "$name-restore" >/dev/null 2>&1 || true
+  docker volume rm "$name-restore-meta" "$name-restore-data" >/dev/null 2>&1 || true
   docker volume rm "$name-meta" "$name-data" >/dev/null 2>&1 || true
   rm -rf -- "$dir"
 }
@@ -48,6 +51,24 @@ ready() {
   return 1
 }
 ready
+if [[ ${1:-} == --verify-package ]]; then
+  export GARAGE_SOURCE=$name GARAGE_SOURCE_ENDPOINT=$GARAGE_ENDPOINT
+  name="$source_name-restore"
+docker volume create "$name-meta" >/dev/null
+docker volume create "$name-data" >/dev/null
+docker run -d --name "$name" -p 127.0.0.1::3900 \
+  -v "$dir/garage.toml:/etc/garage.toml:ro" \
+  -v "$name-meta:/var/lib/garage/meta" -v "$name-data:/var/lib/garage/data" \
+  -e GARAGE_DEFAULT_ACCESS_KEY -e GARAGE_DEFAULT_SECRET_KEY -e GARAGE_DEFAULT_BUCKET \
+  "$image" /garage server --single-node --default-bucket >/dev/null
+  ready
+  name=$source_name
+  export GARAGE_RESTORE="$name-restore" GARAGE_RESTORE_ENDPOINT=$GARAGE_ENDPOINT
+  export BUSYSTACK_STORAGE=s3 BUSYSTACK_S3_REGION=garage BUSYSTACK_S3_BUCKET=objects
+  export AWS_REQUEST_CHECKSUM_CALCULATION=when_required AWS_RESPONSE_CHECKSUM_VALIDATION=when_required
+  bash scripts/verify-package.sh
+  exit 0
+fi
 ./mvnw -B -ntp clean verify
 docker restart "$name" >/dev/null
 ready

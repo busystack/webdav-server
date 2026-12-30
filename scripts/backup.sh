@@ -12,8 +12,18 @@ if grep -Fxq application <<< "$running"; then
   echo 'Stop all application instances and jobs before making a backup.' >&2
   exit 2
 fi
-if [[ ${BUSYSTACK_STORAGE:-filesystem} != filesystem || -e "$archive.blobs" || -e "$archive.blobs.sha256" ]]; then
-  echo 'Use a new output path. This backup procedure supports the Compose filesystem profile only.' >&2
+backend=${BUSYSTACK_STORAGE:-filesystem}
+# Resolve the actual application profile without logging the generated Compose configuration.
+docker compose config --format json | python3 -c '
+import json, os, sys
+service=json.load(sys.stdin)["services"]["application"].get("environment", {})
+if service.get("BUSYSTACK_STORAGE","filesystem") != sys.argv[1]:
+    sys.exit("Select the same storage backend in Compose and the operator environment")
+if sys.argv[1]=="s3" and service.get("BUSYSTACK_S3_BUCKET") != os.environ["BUSYSTACK_S3_BUCKET"]:
+    sys.exit("Check the configured private bucket")
+' "$backend"
+if [[ ! "$backend" =~ ^(filesystem|s3)$ || -e "$archive.blobs" || -e "$archive.blobs.sha256" ]]; then
+  echo 'Choose filesystem or s3 and a new archive path.' >&2
   exit 2
 fi
 
@@ -32,7 +42,11 @@ archive_filename=$(basename -- "$archive")
 (cd "$archive_directory" && sha256sum -- "$archive_filename") > "$archive.sha256"
 objects=$(mktemp "${archive}.blobs.partial.XXXXXXXX")
 trap 'rm -f -- "$temporary" "$objects"' EXIT
-docker compose run -T --rm --no-deps --entrypoint tar application -C /var/lib/busystack -cf - . > "$objects"
+if [[ "$backend" == s3 ]]; then
+  python3 scripts/s3-snapshot.py backup "$objects"
+else
+  docker compose run -T --rm --no-deps --entrypoint tar application -C /var/lib/busystack -cf - . > "$objects"
+fi
 tar -tf "$objects" >/dev/null
 ln -- "$objects" "$archive.blobs"
 (cd "$archive_directory" && sha256sum -- "$archive_filename.blobs") > "$archive.blobs.sha256"
