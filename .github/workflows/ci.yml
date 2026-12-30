@@ -22,13 +22,15 @@ jobs:
           bash scripts/verify-storage.sh
           cd "$BUSYSTACK_DAV_CACHE"
           sha256sum --check <<'EXPECTED'
-          9cd129934f5bdf0ea080452db0a3a66c2f9e20b6e33ab2b2faec47900f7e9c3a  org/busystack/dav-server-common/0.1.0/dav-server-common-0.1.0.jar
+          ac2ac9744cf7a24fd00d25dd39f8cc20d7aabaabef67424633ca879d23cd0af7  org/busystack/dav-server-common/0.1.0/dav-server-common-0.1.0.jar
           3afd8f29bff976a00bc9d429814308dfa0e5dcf5a6a07cc9b4c6f1bb21e0e3c1  org/busystack/dav-server-common/0.1.0/dav-server-common-0.1.0.pom
           EXPECTED
       - name: Package verified JAR and image
         run: bash scripts/package.sh
       - name: Start the packaged bundle and restore into fresh volumes
         run: bash scripts/verify-package.sh
+      - name: Qualify the packaged application with trusted HTTPS and a virtual authenticator
+        run: bash scripts/verify-browser.sh
       - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4
         with:
           name: candidate-${{ github.sha }}
