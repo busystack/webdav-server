@@ -53,9 +53,11 @@ async function issue(digest) {
 }
 // Supply credentials through stdin so process listings and qualification logs remain public-safe.
 function dav(pair,digest=false,method='PROPFIND',path='/',content='') {
+  stage=(digest?'Digest ':'Basic ')+method;
   const args=['--silent','--show-error','--config','-','--cacert','/fixture/ca.pem',
-    '--max-time','30',digest?'--digest':'--basic','-X',method,'-H','Depth: 0',
+    '--max-time','30',digest?'--digest':'--basic','-X',method,
     '--write-out','\n%{http_code}',base+'/dav'+path];
+  if (method==='PROPFIND') args.push('-H','Depth: 0');
   if (content) args.push('--data-binary',content,'-H','Content-Type: '+(content.startsWith('<')?'application/xml':content.startsWith('BEGIN:VCARD')?'text/vcard':'application/octet-stream'));
   const result=spawnSync('curl',args,{input:'user = "'+pair.join(':')+'"\n',encoding:'utf8'});
   assert.equal(result.status,0);

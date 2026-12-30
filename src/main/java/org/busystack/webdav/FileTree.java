@@ -13,6 +13,7 @@ import java.util.*;
 import org.busystack.dav.account.AccountService;
 import org.busystack.dav.config.DeploymentProperties;
 import org.busystack.dav.http.*;
+import org.busystack.dav.identity.PrincipalDirectory;
 import org.busystack.dav.protocol.*;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -54,6 +55,23 @@ class FileTree {
     this.db=db;this.tx=tx;this.deployment=deployment;this.accounts=accounts;this.blobs=blobs;
     this.initialQuota=quota;
     this.introspector=introspector;
+  }
+
+  PrincipalDirectory directory(UUID owner) {
+    return new PrincipalDirectory(db,owner,deployment.publicBaseUrl()+"/api/v1/principals/",
+        Set.of(),id->Map.of());
+  }
+
+  String rawPath(String href) {
+    return DavUris.rawPath(href,deployment.publicBaseUrl());
+  }
+
+  Node reference(UUID owner,List<String> parts) {
+    var roots=db.query(SELECT+" n.owner_id=? AND n.parent_id IS NULL",this::row,owner);
+    if(roots.isEmpty())throw new DavException(404,null);
+    var result=lookup(roots.getFirst(),parts).node();
+    if(result==null)throw new DavException(404,null);
+    return result;
   }
 
   String href(List<String> path,boolean folder) {

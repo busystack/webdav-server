@@ -177,3 +177,16 @@ It exercises setup, passkey enrollment and returning sign-in, account creation
 and disabling, Basic and Digest credential issuance and independent revocation,
 and resource creation, retrieval and deletion. It rejects both a human login
 password and a browser session as DAV authentication. No provider is configured.
+
+## Principal discovery and property expansion
+
+Use an authenticated PROPFIND for DAV:current-user-principal and
+DAV:principal-collection-set. The directory is at `/api/v1/principals/` relative
+to the configured service prefix. Only visible principals participate in
+property discovery and display-name search. Membership is read for each
+request. The principal collection supports principal-match with DAV:self.
+Reports on a resource support DAV:expand-property and
+DAV:acl-principal-prop-set. Nested properties resolve within the configured
+origin and the authorized resource tree. External references never trigger
+an HTTP request. Expansion has a 16-level nesting bound and a 10,000-response
+work bound in addition to the shared XML response budget.
