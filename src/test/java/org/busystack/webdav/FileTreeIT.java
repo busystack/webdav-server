@@ -72,15 +72,16 @@ class FileTreeIT {
   @BeforeEach
   void prepare() {
 
-    alice = accounts.provision("alice", "Alice & Calendar", "a secure Alice password", false);
-    bob = accounts.provision("bob", "Bob Tasks", "a secure Bob password", false);
+    String suffix=UUID.randomUUID().toString().substring(0,8);
+    alice = accounts.provision("alice"+suffix, "Alice & Calendar", "a secure Alice password", false);
+    bob = accounts.provision("bob"+suffix, "Bob Tasks", "a secure Bob password", false);
     aliceAuth =
         basic(
-            "alice",
+            "alice"+suffix,
             accounts.issueDavCredential(alice, "client", Instant.now().plusSeconds(3600)).secret());
     bobAuth =
         basic(
-            "bob",
+            "bob"+suffix,
             accounts.issueDavCredential(bob, "client", Instant.now().plusSeconds(3600)).secret());
     home = "/";
   }
@@ -133,6 +134,78 @@ class FileTreeIT {
     assertThat(sendAs("DELETE",file,"",aliceAuth).statusCode()).isEqualTo(204);
     assertThat(sendAs("GET",file,"",aliceAuth).statusCode()).isEqualTo(404);
     assertThat(jdbc.queryForObject("SELECT used FROM public.file_quota WHERE owner_id=?",Long.class,alice)).isEqualTo(13);
-    assertThat(jdbc.queryForObject("SELECT count(*) FROM public.file_versions",Integer.class)).isEqualTo(2);
+    assertThat(jdbc.queryForObject("SELECT count(*) FROM public.file_versions WHERE owner_id=?",Integer.class,alice)).isEqualTo(2);
+  }
+  @Test
+  void copyMoveAndUnmappedLockRespectNamespaceAndQuota() throws Exception {
+    var base="https://calendar.example/team/dav";
+    var info="<lockinfo xmlns='DAV:'><lockscope><exclusive/></lockscope>"
+        +"<locktype><write/></locktype></lockinfo>";
+    assertThat(sendAs("MKCOL","/first/","",aliceAuth).statusCode()).isEqualTo(201);
+    var initial=sendAs("LOCK","/first/new",info,aliceAuth,"If-None-Match","*");
+    assertThat(initial.statusCode()).isEqualTo(201);
+    var lock=initial.headers().firstValue("Lock-Token").orElseThrow();
+    assertThat(sendAs("GET","/first/new","",aliceAuth).body()).isEmpty();
+    assertThat(sendAs("PUT","/first/new","content",aliceAuth).statusCode()).isEqualTo(423);
+    assertThat(sendAs("PUT","/first/new","content",aliceAuth,"If","("+lock+")").statusCode()).isEqualTo(204);
+    assertThat(sendAs("COPY","/first/","",aliceAuth,"Destination",base+"/first/cycle/")
+        .statusCode()).isEqualTo(403);
+    assertThat(sendAs("COPY","/first/","",aliceAuth,"Destination",base+"/other/")
+        .statusCode()).isEqualTo(201);
+    assertThat(sendAs("GET","/other/new","",aliceAuth).body()).isEqualTo("content");
+    assertThat(sendAs("MOVE","/other/new","",aliceAuth,"Destination",base+"/first/new","Overwrite","F")
+        .statusCode()).isEqualTo(412);
+    assertThat(sendAs("MOVE","/other/new","",aliceAuth,"Destination",base+"/first/new")
+        .statusCode()).isEqualTo(423);
+    assertThat(sendAs("MOVE","/other/new","",aliceAuth,"Destination",base+"/first/new",
+        "If","<"+base+"/first/new> ("+lock+")").statusCode()).isEqualTo(204);
+    assertThat(sendAs("GET","/other/new","",aliceAuth).statusCode()).isEqualTo(404);
+    assertThat(sendAs("GET","/first/new","",aliceAuth).body()).isEqualTo("content");
+    assertThat(jdbc.queryForObject("SELECT used FROM public.file_quota WHERE owner_id=?",Long.class,alice)).isEqualTo(14);
+    assertThat(sendAs("LOCK","/first/",info,aliceAuth).statusCode()).isEqualTo(200);
+    var discovery=sendAs("PROPFIND","/first/new","<propfind xmlns='DAV:'><prop><lockdiscovery/>"
+        +"</prop></propfind>",aliceAuth,"Depth","0");
+    assertThat(discovery.body()).contains(base+"/first/</");
+    assertThat(sendAs("DELETE","/first/new","",aliceAuth).statusCode()).isEqualTo(423);
+  }
+
+  @Test
+  void streamAcrossSignedIntegerBoundaryAndVerifyFullRepresentation() throws Exception {
+    long start=System.nanoTime();
+    long offset=2147483671L;
+    byte[] tail="past the signed integer boundary".getBytes(StandardCharsets.UTF_8);
+    long length=offset+tail.length;
+    assertThat(Runtime.getRuntime().maxMemory()).isLessThan(length);
+    var input=files.resolve("source.bin");
+    try(var channel=java.nio.channels.FileChannel.open(input,
+        java.nio.file.StandardOpenOption.CREATE_NEW,java.nio.file.StandardOpenOption.WRITE)){
+      channel.position(offset);
+      var data=java.nio.ByteBuffer.wrap(tail);
+      while(data.hasRemaining())channel.write(data);
+    }
+    var put=http.send(request("/large",aliceAuth).PUT(HttpRequest.BodyPublishers.ofFile(input))
+        .build(),HttpResponse.BodyHandlers.discarding());
+    assertThat(put.statusCode()).isEqualTo(201);
+    long uploaded=System.nanoTime();
+    var part=sendAs("GET","/large","",aliceAuth,"Range","bytes="+offset+"-");
+    assertThat(part.statusCode()).isEqualTo(206);
+    assertThat(part.body().getBytes(StandardCharsets.UTF_8)).isEqualTo(tail);
+    var get=http.send(request("/large",aliceAuth).GET().build(),HttpResponse.BodyHandlers.ofInputStream());
+    assertThat(get.statusCode()).isEqualTo(200);
+    assertThat(get.headers().firstValueAsLong("Content-Length").orElseThrow()).isEqualTo(length);
+    var actual=java.security.MessageDigest.getInstance("SHA-256");
+    try(var data=new java.security.DigestInputStream(get.body(),actual)){
+      assertThat(data.transferTo(java.io.OutputStream.nullOutputStream())).isEqualTo(length);
+    }
+    long downloaded=System.nanoTime();
+    var expected=java.security.MessageDigest.getInstance("SHA-256");
+    try(var data=new java.security.DigestInputStream(java.nio.file.Files.newInputStream(input),expected)){
+      data.transferTo(java.io.OutputStream.nullOutputStream());
+    }
+    assertThat(actual.digest()).isEqualTo(expected.digest());
+    java.nio.file.Files.delete(input);
+    System.out.printf(java.util.Locale.ROOT,"HTTPS transfer %s bytes=%d maxHeap=%d uploadMillis=%d downloadMillis=%d%n",
+        getClass().getSimpleName(),length,Runtime.getRuntime().maxMemory(),(uploaded-start)/1000000,
+        (downloaded-uploaded)/1000000);
   }
 }

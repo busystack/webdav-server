@@ -17,7 +17,7 @@ import org.w3c.dom.Element;
 
 @Controller
 class FilesController {
-  private static final String METHODS="OPTIONS, GET, HEAD, PUT, DELETE, MKCOL, PROPFIND, LOCK, UNLOCK";
+  private static final String METHODS="OPTIONS, GET, HEAD, PUT, DELETE, COPY, MOVE, MKCOL, PROPFIND, LOCK, UNLOCK";
   private final FileTree tree;
   private final BlobStore blobs;
 
@@ -53,6 +53,7 @@ class FilesController {
           if(node.folder())throw new DavException(405,null);
           stream(request,response,node);
         }
+        case "COPY","MOVE" -> response.setStatus(tree.transfer(owner,path,request)?201:204);
         case "DELETE" -> {
           if(request.getHeader("Depth")!=null&&!"infinity".equals(request.getHeader("Depth")))
             throw new DavException(400,null);
@@ -60,11 +61,12 @@ class FilesController {
         }
         case "LOCK" -> {
           byte[] body=request.getInputStream().readNBytes(MAX_REQUEST+1);
-          var lock=tree.lock(owner,path,request,body);
+          var result=tree.lock(owner,path,request,body);
+          var lock=result.value();
           var root=add(document(),d("prop"));
-          describeLock(add(root,d("lockdiscovery")),lock,tree.href(path,request.getRequestURI().endsWith("/")));
+          describeLock(add(root,d("lockdiscovery")),lock,result.rootHref());
           if(body.length>0)response.setHeader("Lock-Token","<"+lock.uri()+">");
-          xml(response,200,bytes(root.getOwnerDocument()));
+          xml(response,result.created()?201:200,bytes(root.getOwnerDocument()));
         }
         case "UNLOCK" -> {tree.unlock(owner,path,request);response.setStatus(204);}
         case "PROPFIND" -> {
@@ -179,7 +181,7 @@ class FilesController {
           }
           case "lockdiscovery" -> {
             var discovery=add(values,key);
-            for(var lock:tree.locks(node))describeLock(discovery,lock,tree.href(path,node.folder()));
+            for(var lock:tree.locks(node))describeLock(discovery,lock,tree.lockHref(lock));
           }
           default -> throw new IllegalStateException();
         }

@@ -218,7 +218,7 @@ class FileTree {
         stored.bytes(),stored.bytes(),owner);
     UUID id=ticket.node();
     if(id==null)id=create(owner,target,false);
-    String media=r.getContentType();
+    String media="LOCK".equals(r.getMethod())?"application/octet-stream":r.getContentType();
     if(media==null||media.length()>255||media.chars().anyMatch(Character::isISOControl))media="application/octet-stream";
     var version=db.queryForObject("INSERT INTO public.file_versions(owner_id,node_id,object_id,media_type) VALUES (?,?,?,?) RETURNING id",
         UUID.class,owner,id,ticket.object(),media);
@@ -292,6 +292,12 @@ class FileTree {
       if(node==null)throw new DavException(404,null);
       if(target.parent()==null)throw new DavException(403,null);
       var tokens=evaluate(root,path,r,node,true);
+      remove(target,tokens);
+    });
+  }
+
+  private void requireTreeTokens(Target target,Set<String> tokens){
+      var node=target.node();
       requireTokens(node,tokens);
       requireTokens(target.parent(),tokens);
       if(node.folder()){
@@ -305,21 +311,132 @@ class FileTree {
             """,UUID.class,node.id());
         for(var id:active)requireTokens(db.queryForObject(SELECT+" n.id=?",this::row,id),tokens);
       }
-      db.update("UPDATE public.file_nodes SET deleted_at=clock_timestamp() WHERE id=?",node.id());
+  }
+
+  private void releaseTreeLocks(Node node){
       db.update("""
           WITH RECURSIVE subtree(id) AS (
             SELECT id FROM public.file_nodes WHERE id=?
             UNION ALL SELECT n.id FROM public.file_nodes n JOIN subtree s ON n.parent_id=s.id
           ) DELETE FROM public.file_locks WHERE root_id IN (SELECT id FROM subtree)
           """,node.id());
-      change(target.parent(),target.name(),null,null);
+  }
+
+  private void remove(Target target,Set<String> tokens){
+    var node=target.node();
+    requireTreeTokens(target,tokens);
+    db.update("UPDATE public.file_nodes SET deleted_at=clock_timestamp() WHERE id=?",node.id());
+    releaseTreeLocks(node);
+    change(target.parent(),target.name(),null,null);
+  }
+
+  private boolean prefix(List<String> a,List<String> b){
+    return a.size()<=b.size()&&a.equals(b.subList(0,a.size()));
+  }
+
+  boolean transfer(UUID owner,List<String> source,HttpServletRequest r){
+    boolean move="MOVE".equals(r.getMethod());
+    if(Collections.list(r.getHeaders("Destination")).size()!=1
+        ||Collections.list(r.getHeaders("Depth")).size()>1
+        ||Collections.list(r.getHeaders("Overwrite")).size()>1)throw new DavException(400,null);
+    var dest=path(r.getHeader("Destination"));
+    String depth=r.getHeader("Depth"),overwrite=r.getHeader("Overwrite");
+    if(depth!=null&&!"infinity".equals(depth)&&!(depth.equals("0")&&!move))
+      throw new DavException(400,null);
+    if(overwrite!=null&&!"T".equals(overwrite)&&!"F".equals(overwrite))
+      throw new DavException(400,null);
+    if(prefix(source,dest)||prefix(dest,source))throw new DavException(403,null);
+    return tx.execute(status->{
+      var root=root(owner);
+      var from=lookup(root,source);
+      var node=from.node();
+      if(node==null)throw new DavException(404,null);
+      if(!node.folder()&&r.getHeader("Destination").endsWith("/"))throw new DavException(409,null);
+      var target=lookup(root,dest);
+      var tokens=evaluate(root,source,r,node,true);
+      if(target.node()!=null&&"F".equals(overwrite))throw new DavException(412,null);
+      requireTokens(target.parent(),tokens);
+      if(move)requireTreeTokens(from,tokens);
+      if(target.node()!=null)remove(target,tokens);
+      if(move){
+        if(node.folder())verifyDepth(node,dest);
+        releaseTreeLocks(node);
+        db.update("UPDATE public.file_nodes SET parent_id=?,name=? WHERE id=?",
+            target.parent().id(),target.name(),node.id());
+        change(from.parent(),from.name(),null,null);
+        change(target.parent(),target.name(),node.id(),node.version());
+      }else{
+        copy(owner,node,target,!"0".equals(depth),dest);
+      }
+      return target.node()==null;
     });
   }
 
-  Lock lock(UUID owner,List<String> path,HttpServletRequest r,byte[] body){
-    return tx.execute(status->{
+  private void verifyDepth(Node source,List<String> path){
+    if(path.size()>128||href(path,source.folder()).length()>8192)throw new DavException(414,null);
+    if(source.folder())for(var child:childrenOf(source)){
+      var nested=new ArrayList<>(path);nested.add(child.name());
+      verifyDepth(child,nested);
+    }
+  }
+
+  // Copying a revision adds a durable reference to one immutable published object.
+  // Charge its logical length independently, even when physical bytes are shared.
+  private void copy(UUID owner,Node source,Target target,boolean descend,List<String> path){
+    if(path.size()>128||href(path,source.folder()).length()>8192)throw new DavException(414,null);
+    var id=create(owner,target,source.folder());
+    UUID version=null;
+    if(!source.folder()){
+      if(db.update("UPDATE public.file_quota SET used=used+? WHERE owner_id=? AND ?<=quota-used-reserved",
+          source.length(),owner,source.length())!=1)throw new DavException(507,d("quota-not-exceeded"));
+      version=db.queryForObject("""
+          INSERT INTO public.file_versions(owner_id,node_id,object_id,media_type) VALUES (?,?,?,?) RETURNING id
+          """,UUID.class,owner,id,source.blob(),source.type());
+      db.update("UPDATE public.file_nodes SET current_version=? WHERE id=?",version,id);
+    }else if(descend){
+      var parent=db.queryForObject(SELECT+" n.id=?",this::row,id);
+      for(var child:childrenOf(source)){
+        var nested=new ArrayList<>(path);nested.add(child.name());
+        copy(owner,child,new Target(parent,null,child.name()),true,nested);
+      }
+    }
+    change(target.parent(),target.name(),id,version);
+  }
+
+  String lockHref(Lock lock){
+    var parts=db.queryForList("""
+        WITH RECURSIVE ancestors AS (
+          SELECT id,parent_id,name,0 AS level FROM public.file_nodes WHERE id=?
+          UNION ALL SELECT n.id,n.parent_id,n.name,a.level+1
+            FROM public.file_nodes n JOIN ancestors a ON n.id=a.parent_id
+        ) SELECT name FROM ancestors WHERE parent_id IS NOT NULL ORDER BY level DESC
+        """,String.class,lock.root());
+    return href(parts,db.queryForObject("SELECT folder FROM public.file_nodes WHERE id=?",Boolean.class,lock.root()));
+  }
+
+  record LockResult(Lock value,boolean created,String rootHref){}
+
+  LockResult lock(UUID owner,List<String> path,HttpServletRequest r,byte[] body)throws IOException{
+    var ticket=body.length==0?null:tx.execute(status->{
+      var target=lookup(root(owner),path);
+      return target.node()==null?prepare(owner,path,r,0):null;
+    });
+    try{
+      var empty=ticket==null?null:blobs.write(ticket.object(),InputStream.nullInputStream(),0);
+      return tx.execute(status->{
+        if(ticket!=null)publish(owner,path,r,ticket,empty);
+        var lock=applyLock(owner,path,r,body,ticket!=null);
+        return new LockResult(lock,ticket!=null,lockHref(lock));
+      });
+    }catch(IOException|RuntimeException failure){
+      if(ticket!=null)tx.executeWithoutResult(status->abandon(ticket.object()));
+      throw failure;
+    }
+  }
+
+  private Lock applyLock(UUID owner,List<String> path,HttpServletRequest r,byte[] body,boolean created){
       var root=root(owner);var target=lookup(root,path);var node=target.node();
-      var tokens=evaluate(root,path,r,node,true);
+      var tokens=created?Set.<String>of():evaluate(root,path,r,node,true);
       db.update("DELETE FROM public.file_locks WHERE expires_at<=now()");
       if(body.length==0){
         if(node==null||tokens.size()!=1)throw new DavException(412,null);
@@ -352,7 +469,6 @@ class FileTree {
           VALUES (?,?,?,?,?,now()+interval '10 minutes') RETURNING token
           """,UUID.class,node.id(),owner,holder==null?null:propertyBytes(holder),shared,recursive);
       return locks(node).stream().filter(l->l.token().equals(token)).findFirst().orElseThrow();
-    });
   }
 
   void unlock(UUID owner,List<String> path,HttpServletRequest r) {
