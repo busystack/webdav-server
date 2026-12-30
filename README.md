@@ -59,3 +59,32 @@ The current implementation retains all committed versions. Interrupted
 staging expires after one day. A filesystem backup requires stopping every
 writer and cleanup worker, then copying all objects together with the
 corresponding PostgreSQL backup and configuration before restarting.
+
+## Offline backup and isolated restoration
+
+Keep this bundle with its checksums. After extracting an Actions ZIP, set
+`chmod 0755 scripts/init-db.sh`. Stop every application process and job,
+including other hosts. Leave the private database running. In the deployment
+directory run `bash scripts/backup.sh /private/backup` with a new path.
+Protect the archive, the matching .blobs archive, checksums, configuration and original secrets
+together. Resume the source with `docker compose up -d --wait`.
+This procedure requires the Compose filesystem volume. It does not back up an S3 bucket.
+
+Restore trusted backups only. Create an isolated project with fresh volumes,
+the same image and configuration, and a separate loopback port. Keep the
+application stopped. Run `docker compose up -d --wait database`, then
+`bash scripts/restore.sh /private/backup`. Any error requires investigation
+before startup. Never retry on a partially populated target. Restore rotates
+epochs, disables accounts and removes previous browser sessions, passkeys,
+DAV credentials and authorizations. Normal restart retains them. Verify the
+identity of each operator before running offline recovery. For a local user
+mount a private replacement password file and run
+
+```sh
+docker compose run --rm -v /private/password:/run/recovery:ro initialization \
+  --spring.main.web-application-type=none --busystack.recover-account=true \
+  --busystack.recovery-username=alice --busystack.recovery-password-file=/run/recovery
+```
+
+Re-enroll passkeys and issue new application credentials. Keep externally
+managed accounts disabled until their identity binding has been reverified.

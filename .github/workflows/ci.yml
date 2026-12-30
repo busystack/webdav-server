@@ -27,6 +27,8 @@ jobs:
           EXPECTED
       - name: Package verified JAR and image
         run: bash scripts/package.sh
+      - name: Start the packaged bundle and restore into fresh volumes
+        run: bash scripts/verify-package.sh
       - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4
         with:
           name: candidate-${{ github.sha }}
