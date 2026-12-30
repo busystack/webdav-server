@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 umask 077
+source_root=$PWD
 browser="local/webdav-browser:${GITHUB_RUN_ID:?}"
 docker build -t "$browser" qualification/browser
 dir=$(mktemp -d)
@@ -27,6 +28,8 @@ trap cleanup EXIT
 openssl rand -hex 32 > service
 openssl rand -hex 32 > admin
 mkdir fixture
+openssl rand -hex 24 > fixture/local-link
+openssl rand -hex 24 > fixture/local-outage
 openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj '/CN=Disposable qualification CA' \
   -addext 'basicConstraints=critical,CA:TRUE' -keyout ca.key -out fixture/ca.pem 2>/dev/null
 openssl req -newkey rsa:2048 -nodes -subj '/CN=localhost' -keyout server.key -out server.csr 2>/dev/null
@@ -60,3 +63,53 @@ curl --cacert fixture/ca.pem --silent --show-error --fail --max-time 4 --retry 5
 docker run --network host --rm -v "$dir/fixture:/fixture:ro" \
   -e BUSYSTACK_BROWSER_CA_FILE=/fixture/ca.pem -e NODE_EXTRA_CA_CERTS=/fixture/ca.pem \
   -e BUSYSTACK_BROWSER_URL="$BUSYSTACK_PUBLIC_BASE_URL" "$browser"
+
+# Run only after the no-provider installation has completed the entire local flow.
+docker compose stop application
+docker build -t busystack-keycloak-browser:26.8.4 "$source_root/qualification/keycloak"
+openssl req -newkey rsa:2048 -nodes -subj '/CN=idp.identity.test' -keyout server.key -out idp.csr 2>/dev/null
+printf '%s\n' 'subjectAltName=DNS:idp.identity.test' 'extendedKeyUsage=serverAuth' 'basicConstraints=critical,CA:FALSE' > idp.ext
+openssl x509 -req -days 2 -in idp.csr -CA fixture/ca.pem -CAkey ca.key -CAcreateserial -extfile idp.ext -out server.pem
+# The application's private key remains in its independent PKCS#12 file.
+chmod 0444 server.key server.pem
+cp fixture/ca.pem ca.pem
+printf '%s' "$FIXTURE_PASSWORD" > server-password
+chmod 0444 ca.pem server-password
+issuer=$(python3 "$source_root/qualification/keycloak/configure.py")
+port=${issuer#https://idp.identity.test:}
+port=${port%%/*}
+[[ "$port" =~ ^[0-9]+$ ]]
+export COMPOSE_FILE=compose.yaml:tls.yaml:oidc.override.json
+docker compose up -d upstream
+curl --silent --show-error --fail --noproxy '*' --cacert fixture/ca.pem \
+  --resolve "idp.identity.test:$port:127.0.0.1" --retry 60 --retry-all-errors --retry-delay 2 --max-time 5 \
+  "$issuer/.well-known/openid-configuration" |
+  python3 -c 'import sys,json; assert json.load(sys.stdin)["issuer"]==sys.argv[1]' "$issuer"
+mkdir handoff
+scenario(){
+  docker run --network host --rm --add-host idp.identity.test:127.0.0.1 \
+    -v "$dir/fixture:/fixture:ro" -v "$dir/handoff:/handoff" \
+    -e BUSYSTACK_BROWSER_CA_FILE=/fixture/ca.pem -e NODE_EXTRA_CA_CERTS=/fixture/ca.pem \
+    -e BUSYSTACK_BROWSER_URL="$BUSYSTACK_PUBLIC_BASE_URL" -e SCENARIO="$1" "$browser"
+}
+start_service(){
+  docker compose up -d --no-deps application
+  curl --cacert fixture/ca.pem --silent --show-error --fail --max-time 4 --retry 50 \
+    --retry-all-errors --retry-delay 2 "$BUSYSTACK_PUBLIC_BASE_URL/actuator/health/readiness" |
+    python3 -c 'import json,sys; assert json.load(sys.stdin)["status"]=="UP"'
+}
+start_service
+sql(){
+  docker compose exec -T database psql -X -qAt -v ON_ERROR_STOP=1 -U postgres -d busystack -c "$1"
+}
+before=$(sql "SELECT id FROM public.accounts WHERE username='link-me'")
+test -n "$before"
+scenario federation
+test "$(sql "SELECT a.id FROM public.accounts a JOIN public.external_identities e ON e.account_id=a.id WHERE a.username='link-me' AND a.password_hash IS NULL AND e.source='LINKED'")" = "$before"
+test "$(sql "SELECT count(*) FROM public.accounts a JOIN public.external_identities e ON e.account_id=a.id WHERE a.username='federated-browser' AND NOT a.administrator AND e.source='ALLOWLIST'")" = 1
+docker compose stop application upstream
+start_service
+scenario outage
+# Advance only the disposable login timestamp past the configured freshness window.
+sql "UPDATE public.external_identities SET last_verified_at=now()-interval '6 minutes'"
+scenario expired

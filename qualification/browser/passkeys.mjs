@@ -1,6 +1,6 @@
 import { chromium } from 'playwright';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 
@@ -22,11 +22,14 @@ const click = name => page.getByRole('button', {name, exact: true}).click();
 const arrives = path => page.waitForURL(url => url.pathname === '/team' + path);
 const submit = async (name,path) => Promise.all([arrives(path),click(name)]);
 const session = async () => (await context.cookies()).find(cookie => cookie.name === 'JSESSIONID')?.value;
-async function login(enroll) {
+async function login(enroll,user=username,pass=password) {
   stage = enroll ? 'enrollment' : 'returning sign-in';
-  await page.locator('#username').fill(username);
-  await page.locator('#password').fill(password);
+  await page.locator('#username').fill(user);
+  await page.locator('#password').fill(pass);
   await submit('Sign in','/auth/continue');
+  await passkey(enroll);
+}
+async function passkey(enroll) {
   const first = await session();
   assert.ok(first);
   if (enroll) {
@@ -70,12 +73,99 @@ async function revoke(label) {
   await form.getByRole('button',{name:'Revoke access'}).click();
   await form.waitFor({state:'detached'});
 }
+function secret(name) {
+  return readFileSync('/fixture/'+name,'utf8').trim();
+}
+
+async function provider(link) {
+  stage=link?'explicit link':'allowlisted upstream login';
+  if(link)await click('Continue to identity linking');
+  else {
+    await page.goto(base+'/login');
+    await page.locator('a[href*="/oauth2/authorization/upstream"]').click();
+  }
+  await page.locator('#kc-login').waitFor({timeout:30000});
+  assert.equal(new URL(page.url()).hostname,'idp.identity.test');
+  await page.locator('#username').fill(link?'realm-link':'realm-browser');
+  await page.locator('#password').fill(secret(link?'link-password':'upstream-password'));
+  await Promise.all([page.waitForURL(url=>url.origin===new URL(base).origin &&
+    url.pathname==='/team/auth/continue'),page.locator('#kc-login').click()]);
+  await passkey(!link);
+  assert.equal((await page.goto(base+'/admin')).status(),403);
+  await page.goto(base+'/');
+}
+
+async function federated() {
+  await provider(false);
+  const basic=await issue(false);
+  const digest=await issue(true);
+  assert.ok(basic[0]==='federated-browser');
+  assert.equal(dav(basic).status,207);
+  assert.equal(dav(digest,true).status,207);
+  await resourceLifecycle(basic,digest);
+  await revoke('Browser Digest');
+  assert.equal(dav(digest,true).status,401);
+  writeFileSync('/handoff/verified.json',JSON.stringify(basic),{mode:0o600});
+  await submit('Sign out','/login');
+  await login(true,'link-me',secret('local-link'));
+  const old=await issue(false);
+  assert.equal(dav(old).status,207);
+  await page.goto(base+'/security');
+  await provider(true);
+  assert.equal(dav(old).status,401);
+  const linked=await issue(false);
+  assert.ok(linked[0]==='link-me');
+  assert.equal(dav(linked).status,207);
+  await revoke('Browser Basic');
+  assert.equal(dav(linked).status,401);
+  console.log('Passed allowlisted login, realm-role separation, protected linking and revocation');
+}
+
+async function unavailable(expired) {
+  const pair=JSON.parse(readFileSync('/handoff/verified.json','utf8'));
+  assert.equal(dav(pair).status,expired?401:207);
+  if(expired) {
+    console.log('Passed expiry of upstream freshness');
+    return;
+  }
+  stage='provider unavailable';
+  await page.goto(base+'/login');
+  await page.locator('#username').fill('link-me');
+  await page.locator('#password').fill(secret('local-link'));
+  await Promise.all([page.waitForURL(url=>url.pathname.endsWith('/login')&&url.searchParams.has('error')),
+    click('Sign in')]);
+  await page.goto(base+'/login');
+  await login(true,'outage-user',secret('local-outage'));
+  const local=await issue(false);
+  assert.equal(dav(local).status,207);
+  await revoke('Browser Basic');
+  assert.equal(dav(local).status,401);
+  console.log('Passed cold start with provider absent, login separation and local MFA');
+}
+
+async function addLocalUser(user,password) {
+  await page.goto(base+'/');
+  const create=page.locator('form[action$="/admin/accounts"]');
+  await create.locator('[name=username]').fill(user);
+  await create.locator('[name=displayName]').fill(user);
+  await create.locator('[name=password]').fill(password);
+  await submit('Create account','/admin');
+}
+
 try {
   const cdp = await context.newCDPSession(page);
   await cdp.send('WebAuthn.enable');
   await cdp.send('WebAuthn.addVirtualAuthenticator', {options:{
     protocol:'ctap2',transport:'internal',hasResidentKey:true,hasUserVerification:true,
     isUserVerified:true,automaticPresenceSimulation:true}});
+  switch(process.env.SCENARIO || 'standalone') {
+    case 'federation': await federated(); break;
+    case 'outage': await unavailable(false); break;
+    case 'expired': await unavailable(true); break;
+    case 'standalone': await standalone(); break;
+    default: throw new Error('Unrecognized scenario');
+  }
+  async function standalone(){
   assert.equal((await page.goto(base+'/help/setup')).status(),200);
   assert.equal((await page.goto(base+'/setup')).status(),200);
   for (const [key,value] of Object.entries({code,username,password,confirmation:password}))
@@ -123,7 +213,10 @@ try {
   assert.equal(dav(digest,true).status,207);
   await revoke('Browser Digest');
   assert.equal(dav(digest,true).status,401);
+  await addLocalUser('link-me',secret('local-link'));
+  await addLocalUser('outage-user',secret('local-outage'));
   console.log('Packaged standalone account and DAV workflows passed in Chromium',browser.version());
+  }
 } catch (error) {
   console.error('Failed during',stage,error.name,error.operator || '',Number.isInteger(error.actual) ? error.actual : '');
   process.exitCode=1;
