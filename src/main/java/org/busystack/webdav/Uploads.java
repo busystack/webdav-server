@@ -90,6 +90,13 @@ class Uploads {
     });
   }
 
+  @RequestMapping(value={"", "/", "/{id}", "/{id}/publish"},
+      method=org.springframework.web.bind.annotation.RequestMethod.OPTIONS)
+  void options(@PathVariable(required=false) String id,Authentication auth,
+      HttpServletRequest request,HttpServletResponse response)throws IOException{
+    transfer(id,auth,request,response);
+  }
+
   @RequestMapping({"", "/", "/{id}", "/{id}/publish"})
   void transfer(@PathVariable(required=false) String id,Authentication auth,
       HttpServletRequest r,HttpServletResponse response)throws IOException{

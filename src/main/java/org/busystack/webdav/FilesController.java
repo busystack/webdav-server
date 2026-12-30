@@ -25,6 +25,11 @@ class FilesController {
 
   FilesController(FileTree tree,BlobStore blobs,FileAccess access){this.access=access;this.tree=tree;this.blobs=blobs;}
 
+  @RequestMapping(value="/api/v1/principals/**",method=org.springframework.web.bind.annotation.RequestMethod.OPTIONS)
+  void principalOptions(HttpServletRequest request,HttpServletResponse response,Authentication auth)throws IOException {
+    principal(request,response,auth);
+  }
+
   @RequestMapping("/api/v1/principals/**")
   void principal(HttpServletRequest request,HttpServletResponse response,Authentication auth)throws IOException {
     var actor=UUID.fromString(auth.getName());
@@ -84,6 +89,12 @@ class FilesController {
       child.add(member.name());
       walk(actor,multi,member,child,selection,quota,depth-1);
     }
+  }
+
+  // Explicit mapping prevents MVC's synthetic OPTIONS response from hiding DAV capabilities.
+  @RequestMapping(value={"/dav/**","/api/v1/shares/{folder}/**"},method=org.springframework.web.bind.annotation.RequestMethod.OPTIONS)
+  void options(HttpServletRequest request,HttpServletResponse response,Authentication auth)throws IOException {
+    handle(request,response,auth);
   }
 
   @RequestMapping({"/dav/**","/api/v1/shares/{folder}/**"})

@@ -230,6 +230,10 @@ class FileTreeIT {
 
   @Test
   void durableOffsetsConcurrentPatchAndSeparateConditionalPublication()throws Exception{
+    var options=api("OPTIONS","","");
+    assertThat(options.statusCode()).isEqualTo(204);
+    assertThat(options.headers().firstValue("Tus-Version")).hasValue("1.0.0");
+    assertThat(options.headers().firstValue("Tus-Extension")).hasValue("creation,expiration,termination");
     var id=upload("joined",6);
     assertThat(api("PATCH",id,"abc","Upload-Offset","0").headers().firstValue("Upload-Offset")).hasValue("3");
     assertThat(api("PATCH",id,"dup","Upload-Offset","0").statusCode()).isEqualTo(409);
