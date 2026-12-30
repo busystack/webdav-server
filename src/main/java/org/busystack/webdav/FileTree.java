@@ -317,7 +317,8 @@ class FileTree {
       if(updates.accepted()){
         var values=updates.apply(PropertyUpdate.decode(node.dead()));
         var encoded=PropertyUpdate.encode(values);
-        db.update("UPDATE public.file_nodes SET dead=? WHERE id=?",encoded,node.id());
+        String label=values.containsKey(d("displayname"))?scalarText(parse(values.get(d("displayname")))):null;
+        db.update("UPDATE public.file_nodes SET dead=?,label=? WHERE id=?",encoded,label,node.id());
         if(target.parent()!=null)change(target.parent(),target.name(),node.id(),node.version());
       }
       return updates.response(href(path,node.folder()));
@@ -435,7 +436,8 @@ class FileTree {
   private void copy(UUID owner,Node source,Target target,boolean descend,List<String> path){
     if(path.size()>128||href(path,source.folder()).length()>8192)throw new DavException(414,null);
     var id=create(owner,target,source.folder());
-    db.update("UPDATE public.file_nodes SET dead=? WHERE id=?",source.dead(),id);
+    db.update("UPDATE public.file_nodes SET dead=?,label=(SELECT label FROM public.file_nodes WHERE id=?) WHERE id=?",
+        source.dead(),source.id(),id);
     UUID version=null;
     if(!source.folder()){
       if(db.update("UPDATE public.file_quota SET used=used+? WHERE owner_id=? AND ?<=quota-used-reserved",
@@ -710,5 +712,67 @@ class FileTree {
             AND NOT EXISTS(SELECT 1 FROM public.file_versions v WHERE v.object_id=b.id)
           """,owner);
     });
+  }
+  byte[] search(UUID owner,List<String> path,HttpServletRequest request,org.w3c.dom.Element input,
+      SearchRenderer render){
+    return inspect(owner,path,request,arbiter->{
+      String url=href(path,arbiter.folder());
+      var query=new BasicSearch(this,url,input);
+      Node scope;
+      try{scope=lookup(root(owner),query.scope).node();}
+      catch(DavException missing){throw new DavException(403,d("search-scope-valid"));}
+      if(scope==null)throw new DavException(403,d("search-scope-valid"));
+      var result=add(document(),d("multistatus"));
+      if(query.schema){
+        var record=add(result,d("response"));
+        text(record,d("href"),url);
+        text(record,d("status"),"HTTP/1.1 200 OK");
+        BasicSearch.describe(record);
+        return bytes(result.getOwnerDocument());
+      }
+      String sql="""
+          WITH RECURSIVE scope(id,parts,level) AS (
+            SELECT id,ARRAY[]::text[],0 FROM public.file_nodes
+              WHERE owner_id=? AND id=? AND deleted_at IS NULL
+            UNION ALL SELECT n.id,array_append(s.parts,n.name),s.level+1
+              FROM public.file_nodes n JOIN scope s ON n.parent_id=s.id
+              WHERE n.owner_id=? AND n.deleted_at IS NULL AND s.level<?
+          )
+          SELECT n.*,s.parts,v.created_at,v.media_type,v.object_id,b.bytes
+          FROM scope s JOIN public.file_nodes n ON s.id=n.id
+          LEFT JOIN public.file_versions v ON v.id=n.current_version
+          LEFT JOIN public.file_objects b ON b.id=v.object_id
+          WHERE n.owner_id=? AND
+          """+query.predicate+" ORDER BY "+query.ordering+" LIMIT ?";
+      var id=scope.id();
+      var quota=quota(owner);
+      db.query(sql,ps->{
+        ps.setObject(1,owner);ps.setObject(2,id);ps.setObject(3,owner);
+        ps.setInt(4,query.depth);ps.setObject(5,owner);
+        int index=6;
+        for(Object literal:query.values)ps.setObject(index++,literal);
+        ps.setInt(index,query.limit+1);ps.setFetchSize(4);
+      },(org.springframework.jdbc.core.ResultSetExtractor<Void>)rs->{
+        int count=0;
+        while(rs.next()){
+          if(count++==query.limit){
+            var truncated=add(result,d("response"));
+            text(truncated,d("href"),url);
+            text(truncated,d("status"),"HTTP/1.1 507 Insufficient Storage");
+            add(add(truncated,d("error")),d("number-of-matches-within-limits"));
+            break;
+          }
+          var parts=new ArrayList<>(query.scope);
+          parts.addAll(Arrays.asList((String[])rs.getArray("parts").getArray()));
+          render.emit(result,row(rs,count),parts,query.selection,quota);
+        }
+        return null;
+      });
+      return bytes(result.getOwnerDocument());
+    });
+  }
+
+  interface SearchRenderer{
+    void emit(org.w3c.dom.Element root,Node item,List<String> path,org.w3c.dom.Element selection,Quota quota);
   }
 }

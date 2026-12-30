@@ -329,4 +329,27 @@ class FileTreeIT {
     assertThat(jdbc.queryForObject("SELECT used FROM public.file_quota WHERE owner_id=?",Long.class,alice))
         .isEqualTo(3);
   }
+  @Test
+  void schemaScopedOrderingAndTruncationDoNotLeakOtherAccounts()throws Exception{
+    var scope="<from><scope><href>/team/dav/</href><depth>infinity</depth></scope></from>";
+    var schema="<query-schema-discovery xmlns='DAV:'><basicsearch>"+scope
+        +"</basicsearch></query-schema-discovery>";
+    assertThat(sendAs("SEARCH","/",schema,aliceAuth).body()).contains("basicsearchschema","searchable");
+    assertThat(sendAs("MKCOL","/inside/","",aliceAuth).statusCode()).isEqualTo(201);
+    for(var path:List.of("/small","/inside/large"))
+      assertThat(sendAs("PUT",path,path,aliceAuth).statusCode()).isEqualTo(201);
+    assertThat(sendAs("PUT","/hidden","private account content",bobAuth).statusCode()).isEqualTo(201);
+    var search="<searchrequest xmlns='DAV:'><basicsearch><select><prop><displayname/>"
+        +"<getcontentlength/></prop></select>"+scope+"<where><and><not><is-collection/></not>"
+        +"<gt><prop><getcontentlength/></prop><literal>2</literal></gt></and></where>"
+        +"<orderby><order><prop><getcontentlength/></prop><descending/></order></orderby>"
+        +"<limit><nresults>1</nresults></limit></basicsearch></searchrequest>";
+    var matches=sendAs("SEARCH","/",search,aliceAuth);
+    assertThat(matches.statusCode()).isEqualTo(207);
+    assertThat(matches.body()).contains("/inside/large","507 Insufficient Storage").doesNotContain("hidden","small");
+    assertThat(sendAs("SEARCH","/",search.replace("infinity","1"),aliceAuth).body())
+        .contains("/small").doesNotContain("/inside/large","hidden","507 Insufficient Storage");
+    assertThat(sendAs("SEARCH","/",search.replace("is-collection","unknown"),aliceAuth)
+        .statusCode()).isEqualTo(422);
+  }
 }

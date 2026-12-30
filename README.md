@@ -51,11 +51,11 @@ Use an isolated private bucket with the AWS SDK default credential provider.
 The implementation requires multipart upload, range reads, object deletion
 and immediate read-after-write consistency. It re-reads each object to
 verify SHA-256 before committing publication. Configure incomplete multipart
-expiration at the provider. Garage qualification is still outstanding.
+expiration at the provider. The pinned Garage fixture exercises these operations.
 
 BUSYSTACK_QUOTA_BYTES sets the initial per-account quota (64 GiB by default).
 Used bytes include retained versions and trash. Pending writes reserve space.
-The current implementation retains all committed versions. Interrupted
+Explicit trash purge releases retained versions. Interrupted
 staging expires after one day. A filesystem backup requires stopping every
 writer and cleanup worker, then copying all objects together with the
 corresponding PostgreSQL backup and configuration before restarting.
@@ -129,3 +129,40 @@ If tokens and HTTP conditions for the target. A destination change returns
 412 and preserves the upload until cancellation or expiration. A successful
 publication returns 201 or 204 and consumes the session. A new revision,
 history entry, quota update and parent change commit together.
+
+## Retention and quotas
+
+The bundle includes openapi.json for the versioned transfer and retention APIs.
+Use GET /api/v1/history with a URL-encoded href, then POST to
+/api/v1/history/{version}/restore with that same href. Supply the current
+If-Match validator to reject competing edits. Restoring appends a new revision.
+GET /api/v1/trash lists deleted entries. POST to /api/v1/trash/{id}/restore
+to recover a free original name under a live parent. DELETE /api/v1/trash/{id}
+permanently purges its contents and retained revisions.
+
+Each logical revision is charged once including every retained revision in
+trash. Copies have independent logical charges even when they refer to the same
+immutable object. The quota includes active reservations. Set
+BUSYSTACK_QUOTA_BYTES before first access to choose the initial quota per
+account (default 64 GiB). Old revisions and trash are retained until explicit
+purge. Collections retain change metadata for synchronization. Pagination
+cursors last 24 hours. Purge detaches content and asynchronously reclaims blobs
+only after all revision references and active download leases have gone.
+Keep additional capacity for staged segments and the assembled object.
+
+## Search and synchronization
+
+Use SEARCH on the service root or another readable resource. OPTIONS returns
+the DASL header. DAV:supported-query-grammar-set and query-schema-discovery
+describe basicsearch. Each request selects a single scope at depth 0, 1 or
+infinity. Search and order by displayname, getcontentlength, getcontenttype,
+getlastmodified or getetag. String comparison is case sensitive. The optional
+like operator supports percent and underscore with backslash escaping. The
+server rejects unsupported operators, typed literals and caseless requests
+with 422. It does not inspect file contents. A 207 with 507 on the arbiter
+indicates partial results. At most 500 matching entries are returned.
+
+Use DAV:sync-collection with Depth 0 and sync-level 1 on a folder. Submit an
+empty sync-token for the initial listing. On 507 within 207, repeat with the
+returned token until the page completes. A continuation expires after 24 hours.
+Keep separate tokens for each folder. A rejected token requires a fresh sync.

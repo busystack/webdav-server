@@ -25,9 +25,10 @@ test "$(docker inspect --format '{{index .Config.Labels "org.opencontainers.imag
 test "$(docker run --rm --entrypoint sha256sum "$image" application.jar | cut -d' ' -f1)" = "$(sha256sum "target/$jar" | cut -d' ' -f1)"
 docker save "$image" | gzip -n > "$out/image.tar.gz"
 cp "target/$jar" compose.yaml README.md LICENSE NOTICE THIRD-PARTY-NOTICES "$out/"
+cp docs/openapi.json "$out/"
 cp scripts/{init-db,backup,restore}.sh "$out/scripts/"
 cp target/classes/META-INF/sbom/application.cdx.json "$out/"
 echo "BUSYSTACK_APPLICATION_IMAGE=$image" > "$out/image.env"
 docker inspect --format '{{.Id}}' "$image" > "$out/image.id"
 echo "$revision" > "$out/SOURCE"
-(cd "$out" && sha256sum "$jar" image.* compose.yaml scripts/*.sh README.md LICENSE NOTICE THIRD-PARTY-NOTICES SOURCE application.cdx.json > SHA256SUMS)
+(cd "$out" && sha256sum "$jar" image.* compose.yaml scripts/*.sh README.md LICENSE NOTICE THIRD-PARTY-NOTICES SOURCE application.cdx.json openapi.json > SHA256SUMS)

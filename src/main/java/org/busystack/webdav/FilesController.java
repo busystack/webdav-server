@@ -17,7 +17,7 @@ import org.w3c.dom.Element;
 
 @Controller
 class FilesController {
-  private static final String METHODS="OPTIONS, GET, HEAD, PUT, DELETE, COPY, MOVE, MKCOL, PROPFIND, PROPPATCH, REPORT, LOCK, UNLOCK";
+  private static final String METHODS="OPTIONS, GET, HEAD, PUT, DELETE, COPY, MOVE, MKCOL, PROPFIND, PROPPATCH, REPORT, SEARCH, LOCK, UNLOCK";
   private final FileTree tree;
   private final BlobStore blobs;
 
@@ -29,7 +29,14 @@ class FilesController {
     try{
       var path=tree.path(request.getRequestURI());
       switch(request.getMethod()){
-        case "OPTIONS" -> response.setHeader("Allow",METHODS);
+        case "OPTIONS" -> {
+          response.setHeader("Allow",METHODS);
+          response.setHeader("DASL","<DAV:basicsearch>");
+        }
+        case "SEARCH" -> {
+          var input=parse(request.getInputStream().readNBytes(MAX_REQUEST+1));
+          xml(response,207,tree.search(owner,path,request,input,this::properties));
+        }
         case "MKCOL" -> {
           byte[] body=request.getInputStream().readNBytes(MAX_REQUEST+1);
           if(body.length>0) {
@@ -185,13 +192,14 @@ class FilesController {
         d("supportedlock"),d("lockdiscovery"),d("quota-used-bytes"),d("quota-available-bytes")));
     var dead=PropertyUpdate.decode(node.dead());
     valid.addAll(dead.keySet());
+    valid.add(d("supported-query-grammar-set"));
     if(node.folder())valid.addAll(List.of(d("sync-token"),d("supported-report-set")));
     if(!node.folder())valid.addAll(List.of(d("getcontentlength"),d("getcontenttype"),d("getlastmodified"),d("getetag")));
     Set<QName> wanted=new LinkedHashSet<>();
     if(prop!=null)for(var item:children(prop))wanted.add(name(item));
     else{
       wanted.addAll(valid);
-      if(!names)wanted.removeAll(Set.of(d("quota-used-bytes"),d("quota-available-bytes"),d("sync-token"),d("supported-report-set")));
+      if(!names)wanted.removeAll(Set.of(d("supported-query-grammar-set"),d("quota-used-bytes"),d("quota-available-bytes"),d("sync-token"),d("supported-report-set")));
       var include=selection==null?null:child(selection,DAV,"include");
       if(include!=null)for(var item:children(include))wanted.add(name(item));
     }
@@ -203,6 +211,8 @@ class FilesController {
         if(!found||names){add(values,key);continue;}
         if(dead.containsKey(key)){appendCopy(values,parse(dead.get(key)));continue;}
         switch(key.getLocalPart()){
+          case "supported-query-grammar-set" ->
+              add(add(add(add(values,key),d("supported-query-grammar")),d("grammar")),d("basicsearch"));
           case "sync-token" -> text(values,key,node.token());
           case "supported-report-set" ->
               add(add(add(add(values,key),d("supported-report")),d("report")),d("sync-collection"));
