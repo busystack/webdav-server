@@ -105,3 +105,27 @@ is read back to check its byte length and SHA-256 digest. The HTTP entity tag
 comes from the revision UUID. The current filesystem backup scripts cannot
 back up a bucket. Keep object storage in qualification until its recovery
 and maintenance procedures are verified.
+
+## Resumable transfer
+
+Use a named DAV credential or a local dav-scoped access token for
+/api/v1/uploads under the public base URL. Use TLS and a non-browser client.
+Send Tus-Resumable 1.0.0 on each transfer request. POST to create an upload
+with Upload-Length and either a Destination header or a target entry in
+Upload-Metadata containing the base64-encoded, percent-escaped DAV URL.
+The target must name a file. Creation reserves the entire logical length.
+
+HEAD the returned Location to read the committed offset. PATCH with
+application/offset+octet-stream and the current Upload-Offset. Each accepted
+request adds one independently checked immutable object. A competing writer
+receives 409. A process failure before offset commit leaves the old offset
+authoritative. An abandoned writer lease expires in 15 minutes. Resume from
+the offset reported by HEAD. Uploads expire 24 hours after creation.
+DELETE cancels the reservation and queues cleanup.
+
+Transfer completion leaves the file invisible. POST to the upload URL with
+/publish appended to reassemble the bytes and publish. Supply applicable DAV
+If tokens and HTTP conditions for the target. A destination change returns
+412 and preserves the upload until cancellation or expiration. A successful
+publication returns 201 or 204 and consumes the session. A new revision,
+history entry, quota update and parent change commit together.

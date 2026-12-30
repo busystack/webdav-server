@@ -25,7 +25,7 @@ public class BusyStackApplication {
   DavProfile profile() {
     return new DavProfile(Set.of("GET","HEAD","DELETE","POST","PUT","OPTIONS","PROPFIND","PROPPATCH",
         "MKCOL","COPY","MOVE","REPORT","ACL","LOCK","UNLOCK","SEARCH","PATCH"),
-        Set.of());
+        Set.of(),Set.of("/api/v1"));
   }
 
   public static void main(String[] args) {

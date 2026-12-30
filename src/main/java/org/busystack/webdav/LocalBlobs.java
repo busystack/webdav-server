@@ -54,6 +54,10 @@ final class LocalBlobs implements BlobStore {
     return new Stored(length,HexFormat.of().formatHex(hash.digest()));
   }
 
+  @Override public InputStream open(UUID key)throws IOException{
+    return Files.newInputStream(root.resolve(key.toString()),StandardOpenOption.READ,LinkOption.NOFOLLOW_LINKS);
+  }
+
   @Override public void read(UUID key,long start,long count,OutputStream output) throws IOException {
     try(var file=FileChannel.open(root.resolve(key.toString()),StandardOpenOption.READ,LinkOption.NOFOLLOW_LINKS)){
       file.position(start);

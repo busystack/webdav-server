@@ -46,11 +46,14 @@ class FileTree {
   private final AccountService accounts;
   private final BlobStore blobs;
   private final long initialQuota;
+  private final org.springframework.security.oauth2.server.resource.introspection.OpaqueTokenIntrospector introspector;
 
   FileTree(JdbcTemplate db,TransactionTemplate tx,DeploymentProperties deployment,
+      org.springframework.security.oauth2.server.resource.introspection.OpaqueTokenIntrospector introspector,
       AccountService accounts,BlobStore blobs,@Value("${busystack.quota-bytes:68719476736}") long quota){
     this.db=db;this.tx=tx;this.deployment=deployment;this.accounts=accounts;this.blobs=blobs;
     this.initialQuota=quota;
+    this.introspector=introspector;
   }
 
   String href(List<String> path,boolean folder) {
@@ -78,6 +81,12 @@ class FileTree {
         rs.getString("name"),rs.getBoolean("folder"),rs.getLong("revision"),
         rs.getObject("current_version",UUID.class),rs.getObject("object_id",UUID.class),
         rs.getLong("bytes"),rs.getString("media_type"),created==null?null:created.toInstant());
+  }
+
+  void requireCurrent(UUID owner) {
+    var auth=org.springframework.security.core.context.SecurityContextHolder.getContext().getAuthentication();
+    if(!accounts.isClientAccessCurrent(owner) ||
+        !org.busystack.dav.security.CurrentClient.current(auth,owner,db,introspector))throw new DavException(403,null);
   }
 
   private Node root(UUID user) {
@@ -128,7 +137,7 @@ class FileTree {
     var inputs=Collections.list(r.getHeaders("If"));
     Set<String> tokens=Set.of();
     if(!inputs.isEmpty()){
-      var condition=DavIf.parse(String.join(" ",inputs),r.getRequestURI(),this::path);
+      var condition=DavIf.parse(String.join(" ",inputs),href(path,node!=null&&node.folder()),this::path);
       if(!condition.matchesStates(target->{
         Node item=lookup(root,target).node();
         if(item==null)return DavIf.ResourceState.ABSENT;
@@ -162,7 +171,7 @@ class FileTree {
         """,length,owner,length)!=1)throw new DavException(507,d("quota-not-exceeded"));
   }
 
-  private Ticket prepare(UUID owner,List<String> path,HttpServletRequest r,long length){
+  Ticket prepare(UUID owner,List<String> path,HttpServletRequest r,long length){
     Node root=root(owner);
     Target target=lookup(root,path);
     checkPublication(root,target,path,r);
@@ -202,8 +211,9 @@ class FileTree {
     }
   }
 
-  private Publication publish(UUID owner,List<String> path,HttpServletRequest r,Ticket ticket,BlobStore.Stored stored){
+  Publication publish(UUID owner,List<String> path,HttpServletRequest r,Ticket ticket,BlobStore.Stored stored){
     var root=root(owner);
+    requireCurrent(owner);
     Target target=lookup(root,path);
     checkPublication(root,target,path,r);
     if(!ticket.parent().equals(target.parent().id())
@@ -218,7 +228,7 @@ class FileTree {
         stored.bytes(),stored.bytes(),owner);
     UUID id=ticket.node();
     if(id==null)id=create(owner,target,false);
-    String media="LOCK".equals(r.getMethod())?"application/octet-stream":r.getContentType();
+    String media="PUT".equals(r.getMethod())?r.getContentType():"application/octet-stream";
     if(media==null||media.length()>255||media.chars().anyMatch(Character::isISOControl))media="application/octet-stream";
     var version=db.queryForObject("INSERT INTO public.file_versions(owner_id,node_id,object_id,media_type) VALUES (?,?,?,?) RETURNING id",
         UUID.class,owner,id,ticket.object(),media);
@@ -239,7 +249,7 @@ class FileTree {
         parent.id(),revision,name,node,version);
   }
 
-  private void abandon(UUID key) {
+  void abandon(UUID key) {
     db.update("""
         WITH abandoned AS (
           UPDATE public.file_objects SET state='CLEANUP',deadline=now()

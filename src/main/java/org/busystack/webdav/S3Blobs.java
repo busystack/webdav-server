@@ -76,6 +76,10 @@ final class S3Blobs implements BlobStore, AutoCloseable {
     return new Stored(length,HexFormat.of().formatHex(digest));
   }
 
+  @Override public InputStream open(UUID key){
+    return client.getObject(r->r.bucket(bucket).key("objects/"+key));
+  }
+
   @Override public void read(UUID key,long start,long count,OutputStream output) throws IOException {
     if(count==0)return;
     try(var input=client.getObject(r->r.bucket(bucket).key("objects/"+key)

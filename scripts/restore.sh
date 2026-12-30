@@ -39,12 +39,15 @@ DECLARE
   affected integer;
 BEGIN
   IF NOT EXISTS (SELECT 1 FROM dav_common_migrations.flyway_schema_history WHERE version='1' AND success)
-     OR NOT EXISTS (SELECT 1 FROM webdav_migrations.flyway_schema_history WHERE version='1' AND success)
+     OR NOT EXISTS (SELECT 1 FROM webdav_migrations.flyway_schema_history WHERE version='2' AND success)
      OR EXISTS (SELECT 1 FROM dav_common_migrations.flyway_schema_history WHERE NOT success OR version <> '1')
-     OR EXISTS (SELECT 1 FROM webdav_migrations.flyway_schema_history WHERE NOT success OR version <> '1') THEN
+     OR EXISTS (SELECT 1 FROM webdav_migrations.flyway_schema_history WHERE NOT success OR version NOT IN ('1','2')) THEN
     RAISE EXCEPTION 'Unsupported migration history. Keep the application stopped.';
   END IF;
   DELETE FROM public.file_locks;
+  DELETE FROM public.file_uploads;
+  UPDATE public.file_objects SET state='CLEANUP',deadline=now() WHERE state='STAGING';
+  UPDATE public.file_quota SET reserved=0;
   IF to_regclass('public.installation_state') IS NOT NULL THEN
     UPDATE installation_state SET code_verifier=NULL,expires_at=NULL,failed_attempts=0,
       initialized=initialized OR EXISTS(SELECT 1 FROM accounts),

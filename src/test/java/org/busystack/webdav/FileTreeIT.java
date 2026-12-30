@@ -208,4 +208,50 @@ class FileTreeIT {
         getClass().getSimpleName(),length,Runtime.getRuntime().maxMemory(),(uploaded-start)/1000000,
         (downloaded-uploaded)/1000000);
   }
+  private HttpResponse<String> api(String method,String path,String data,String... headers)throws Exception{
+    var builder=HttpRequest.newBuilder(URI.create("https://127.0.0.1:"+port+"/team/api/v1/uploads"+path))
+        .header("Authorization",aliceAuth)
+        .method(method,HttpRequest.BodyPublishers.ofString(data));
+    if(!method.equals("OPTIONS"))builder.header("Tus-Resumable","1.0.0");
+    if(method.equals("PATCH"))builder.header("Content-Type","application/offset+octet-stream");
+    if(headers.length>0)builder.headers(headers);
+    return http.send(builder.build(),HttpResponse.BodyHandlers.ofString());
+  }
+
+  private String upload(String target,long length)throws Exception{
+    var response=api("POST","","","Upload-Length",Long.toString(length),"Upload-Metadata","target "+
+        Base64.getEncoder().encodeToString(("/team/dav/"+target).getBytes(StandardCharsets.US_ASCII)));
+    assertThat(response.statusCode()).isEqualTo(201);
+    assertThat(response.headers().firstValue("Upload-Expires")).isPresent();
+    var location=response.headers().firstValue("Location").orElseThrow();
+    assertThat(location).startsWith("https://calendar.example/team/api/v1/uploads/");
+    return location.substring(location.lastIndexOf('/'));
+  }
+
+  @Test
+  void durableOffsetsConcurrentPatchAndSeparateConditionalPublication()throws Exception{
+    var id=upload("joined",6);
+    assertThat(api("PATCH",id,"abc","Upload-Offset","0").headers().firstValue("Upload-Offset")).hasValue("3");
+    assertThat(api("PATCH",id,"dup","Upload-Offset","0").statusCode()).isEqualTo(409);
+    assertThat(api("POST",id+"/publish","").statusCode()).isEqualTo(409);
+    assertThat(api("HEAD",id,"").headers().firstValue("Upload-Offset")).hasValue("3");
+    var executor=java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor();
+    try(executor){
+      var one=executor.submit(()->api("PATCH",id,"def","Upload-Offset","3").statusCode());
+      var two=executor.submit(()->api("PATCH",id,"def","Upload-Offset","3").statusCode());
+      assertThat(List.of(one.get(),two.get())).containsExactlyInAnyOrder(204,409);
+    }
+    assertThat(sendAs("GET","/joined","",aliceAuth).statusCode()).isEqualTo(404);
+    assertThat(api("POST",id+"/publish","").statusCode()).isEqualTo(201);
+    assertThat(sendAs("GET","/joined","",aliceAuth).body()).isEqualTo("abcdef");
+    assertThat(api("HEAD",id,"").statusCode()).isEqualTo(404);
+    var changed=upload("joined",1);
+    assertThat(api("PATCH",changed,"x","Upload-Offset","0").statusCode()).isEqualTo(204);
+    assertThat(sendAs("PUT","/joined","new",aliceAuth).statusCode()).isEqualTo(204);
+    assertThat(api("POST",changed+"/publish","").statusCode()).isEqualTo(412);
+    assertThat(api("HEAD",changed,"").headers().firstValue("Upload-Offset")).hasValue("1");
+    assertThat(sendAs("GET","/joined","",aliceAuth).body()).isEqualTo("new");
+    assertThat(api("DELETE",changed,"").statusCode()).isEqualTo(204);
+    assertThat(jdbc.queryForObject("SELECT reserved FROM public.file_quota WHERE owner_id=?",Long.class,alice)).isZero();
+  }
 }
