@@ -26,7 +26,7 @@ test "$(docker run --rm --entrypoint sha256sum "$image" application.jar | cut -d
 docker save "$image" | gzip -n > "$out/image.tar.gz"
 cp "target/$jar" compose.yaml tls.yaml README.md LICENSE NOTICE THIRD-PARTY-NOTICES "$out/"
 cp docs/openapi.json "$out/"
-cp scripts/s3-snapshot.py scripts/{init-db,initialize,backup,restore}.sh "$out/scripts/"
+cp scripts/s3-snapshot.py scripts/{init-db,initialize,backup,restore,recover-local}.sh "$out/scripts/"
 cp target/classes/META-INF/sbom/application.cdx.json "$out/"
 mkdir -p "$out/docs"
 cp README.md "$out/docs/GETTING_STARTED.md"

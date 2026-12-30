@@ -44,7 +44,7 @@ expected = {
     "README.md", "LICENSE", "NOTICE", "THIRD-PARTY-NOTICES", "image.tar.gz", "image.env",
     "image.id", "SOURCE", jar, "compose.yaml", "tls.yaml", "application.cdx.json", "docs/conformance.md",
     "docs/GETTING_STARTED.md", "scripts/init-db.sh", "scripts/initialize.sh", "scripts/backup.sh",
-    "scripts/restore.sh", "scripts/s3-snapshot.py", "openapi.json",
+    "scripts/restore.sh", "scripts/recover-local.sh", "scripts/s3-snapshot.py", "openapi.json",
 }
 release = Path("target/candidate")
 archive = release / f"{name}-{version}-linux-amd64.tar.gz"

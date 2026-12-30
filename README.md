@@ -159,16 +159,31 @@ before startup. Never retry on a partially populated target. Restore rotates
 epochs, disables accounts and removes previous browser sessions, passkeys,
 DAV credentials and authorizations. Normal restart retains them. Verify the
 identity of each operator before running offline recovery. For a local user
-mount a private replacement password file and run
+provide a private replacement password file to the local recovery command.
+It refuses an active Compose application and uses a temporary owner-only
+file under the container's private /tmp mount. Stop other hosts separately.
 
 ```sh
-docker compose run --rm -v /private/password:/run/recovery:ro initialization \
-  --spring.main.web-application-type=none --busystack.recover-account=true \
-  --busystack.recovery-username=alice --busystack.recovery-password-file=/run/recovery
+bash scripts/recover-local.sh alice < /private/password
 ```
 
-Re-enroll passkeys and issue new application credentials. Keep externally
-managed accounts disabled until their identity binding has been reverified.
+Externally managed accounts require independent verification of the exact
+issuer and immutable subject against trusted records. Restore that provider
+and the original client configuration. Run this command with every server
+process still stopped. The command fails on a different binding.
+
+```sh
+docker compose run --rm --no-deps -T initialization \
+  --spring.main.web-application-type=none --busystack.recover-external-account=true \
+  --busystack.recovery-username="$ACCOUNT" --busystack.recovery-issuer="$ISSUER" \
+  --busystack.recovery-subject="$SUBJECT"
+```
+
+Leave unverified accounts disabled. Start the service, sign in through the
+appropriate method, enroll new passkeys and issue new application credentials.
+The external recovery operation never sets a password. It requires a fresh
+provider login. Check a known resource and its properties with a new device.
+Check that the pre-restore device credentials are rejected.
 
 ## Object storage qualification
 

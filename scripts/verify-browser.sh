@@ -178,5 +178,60 @@ scenario outage
 # Advance only the disposable login timestamp past the configured freshness window.
 sql "UPDATE public.external_identities SET last_verified_at=now()-interval '6 minutes'"
 scenario expired
+# Restore the real client-created resources into fresh private volumes. Keep the
+# same external issuer, account subject and HTTPS origin, and stop the source UI.
+if [[ $mode == root ]]; then
+  docker compose stop application
+  source_identity=$(sql "SELECT id FROM public.accounts WHERE username='outage-user'")
+  source_epoch=$(sql "SELECT recovery_epoch FROM public.system_state")
+  test -n "$source_identity"
+  test -n "$source_epoch"
+  test "$(sql "SELECT count(*) FROM public.user_credentials")" -gt 0
+  test "$(sql "SELECT count(*) FROM public.dav_credentials")" -gt 0
+  bash scripts/backup.sh "$dir/browser.dump"
+  docker compose start upstream
+  provider=$(docker compose ps -q upstream)
+  test -n "$provider"
+  (
+    export COMPOSE_PROJECT_NAME="$COMPOSE_PROJECT_NAME-recovery"
+    network="${COMPOSE_PROJECT_NAME}_default"
+    connected=false
+    finish_recovery() {
+      if $connected; then docker network disconnect "$network" "$provider"; fi
+      docker compose down -v --remove-orphans
+    }
+    trap finish_recovery EXIT
+    docker compose up -d --wait --wait-timeout 180 database
+    docker network connect --alias idp.identity.test "$network" "$provider"
+    connected=true
+    bash scripts/restore.sh "$dir/browser.dump"
+    test "$(sql 'SELECT recovery_epoch FROM public.system_state')" != "$source_epoch"
+    test "$(sql 'SELECT count(*) FROM public.accounts WHERE enabled')" = 0
+    for relation in dav_credentials user_credentials spring_session oauth2_authorization; do
+      test "$(sql "SELECT count(*) FROM public.$relation")" = 0
+    done
+    echo "Restored into fresh volumes and verified access invalidation"
+    openssl rand -hex 32 > fixture/recovered
+    bash scripts/recover-local.sh outage-user < fixture/recovered
+    echo "Reactivated only the verified local identity using the packaged recovery command"
+    # This is the fixture's original stable subject, recorded independently of the restored database.
+    docker compose run --rm --no-deps -T initialization \
+      --spring.main.web-application-type=none --spring.main.banner-mode=off --logging.level.root=OFF \
+      --busystack.recover-external-account=true --busystack.recovery-username=federated-browser \
+      --busystack.recovery-issuer="$issuer" --busystack.recovery-subject=d0880a2f-bb8e-4f40-84dd-f0707fe08c77
+    test "$(sql "SELECT id FROM public.accounts WHERE enabled AND username='outage-user'")" = "$source_identity"
+    test "$(sql "SELECT count(*) FROM public.accounts WHERE enabled AND username='federated-browser' AND password_hash IS NULL")" = 1
+    test "$(sql 'SELECT count(*) FROM public.accounts WHERE enabled')" = 2
+    curl --silent --show-error --fail --noproxy '*' --cacert fixture/ca.pem \
+      --resolve "idp.identity.test:$port:127.0.0.1" --retry 50 --retry-all-errors --retry-delay 2 --max-time 5 \
+      "$issuer/.well-known/openid-configuration" |
+      python3 -c 'import sys,json; assert json.load(sys.stdin)["issuer"]==sys.argv[1]' "$issuer"
+    echo "Verified the restored provider subject and identity separation"
+    start_service
+    scenario recovered
+    test "$(sql 'SELECT count(*) FROM public.user_credentials')" = 2
+    test "$(sql 'SELECT count(*) FROM public.accounts WHERE enabled')" = 2
+  )
+fi
 if (( replica_status )); then exit "$replica_status"; fi
 exit "$litmus_status"

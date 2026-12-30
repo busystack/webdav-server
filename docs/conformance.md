@@ -63,6 +63,20 @@ mount or personal resource tree for both the arbiter and scope.
 | §§5.11–5.12, 5.16, 5.18–5.19 | Typed literals, language tests, contains and caseless matching are optional and unavailable. Unsupported operators produce 422. The schema lists like as its optional operator. Only five fields are searchable and sortable. | searchUsesThreeValuedPredicatesAndPreservesLiteralWhitespace, schemaScopedOrderingAndTruncationDoNotLeakOtherAccounts |
 | §7 | FileAccess restricts the mount before scope evaluation. Names and result counts do not include another account or private siblings. | sharedFolderBoundsSearchWritesLockOwnershipAndPagedTokens |
 
+## Recovery of an installed service
+
+The root HTTPS browser job creates a file and a namespaced property through
+DAV. It stops the source application, backs it up, restores into a second
+Compose project and checks the rotated recovery epoch and absence of
+active accounts, credentials, sessions and OAuth authorizations. It
+recovers two identities offline and reconnects the same Keycloak service
+to the isolated project. The recovered browser scenario enrolls new
+passkeys, checks exact content and properties with new credentials and
+requires pre-restore credentials to remain invalid. The second identity
+must still be unable to read the first identity's private resource.
+This browser scenario uses the filesystem. The separate Garage test checks
+the database and retained S3 objects after restore.
+
 ## Qualification boundary
 
 purgeAndCleanupProtectAnOpenStreamThroughLeaseRenewal pauses a 32 MiB

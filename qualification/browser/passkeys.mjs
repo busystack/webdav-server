@@ -150,6 +150,7 @@ async function unavailable(expired) {
   assert.equal(dav(local).status,207);
   await revoke('Browser Basic');
   assert.equal(dav(local).status,401);
+  if(!prefix) await writeBackupFixture(await issue(false),await issue(true));
   console.log('Passed cold start with provider absent, login separation and local MFA');
 }
 
@@ -171,6 +172,7 @@ try {
   switch(process.env.SCENARIO || 'standalone') {
     case 'federation': await federated(); break;
     case 'outage': await unavailable(false); break;
+    case 'recovered': await recovered(); break;
     case 'expired': await unavailable(true); break;
     case 'standalone': await standalone(); break;
     default: throw new Error('Unrecognized scenario');
@@ -330,4 +332,50 @@ async function authorizeNativeClient(basic, digest) {
   } finally {
     await client.dispose();
   }
+}
+
+async function writeBackupFixture(oldBasic,oldDigest) {
+  if(prefix) return;
+  stage='prepare recovery fixture';
+  const path='/retained.txt';
+  const content='Content created before backup\nÉquipe 雪';
+  assert.equal(dav(oldBasic,false,'PUT',path,content).status,201);
+  const patch='<propertyupdate xmlns="DAV:"><set><prop><note xmlns="urn:example">retained</note>'
+    +'</prop></set></propertyupdate>';
+  assert.equal(dav(oldBasic,false,'PROPPATCH',path,patch).status,207);
+  assert.ok(dav(oldDigest,true,'GET',path).body===content);
+  writeFileSync('/handoff/restore.json',JSON.stringify({path,content,oldBasic,oldDigest}),{mode:0o600});
+}
+
+async function recovered() {
+  stage='old credentials after restore';
+  const {path,content,oldBasic,oldDigest}=JSON.parse(readFileSync('/handoff/restore.json','utf8'));
+  const providerPair=JSON.parse(readFileSync('/handoff/verified.json','utf8'));
+  assert.equal(dav(oldBasic).status,401);
+  assert.equal(dav(oldDigest,true).status,401);
+  assert.equal(dav(providerPair).status,401);
+  await page.goto(base+'/login');
+  await login(true,'outage-user',secret('recovered'));
+  const current=await issue(false);
+  const digest=await issue(true);
+  assert.equal(dav(oldBasic).status,401);
+  assert.equal(dav(oldDigest,true).status,401);
+  for (const [pair,useDigest] of [[current,false],[digest,true]]) {
+    const response=dav(pair,useDigest,'GET',path);
+    assert.equal(response.status,200);
+    assert.ok(response.body===content);
+  }
+  const selection='<propfind xmlns="DAV:"><prop><note xmlns="urn:example"/></prop></propfind>';
+  const props=dav(current,false,'PROPFIND',path,selection);
+  assert.equal(props.status,207);
+  assert.ok(props.body.includes('retained'));
+  console.log('Passed restored account MFA, original DAV bytes, property and credential invalidation');
+  await page.goto(base+'/');
+  await submit('Sign out','/login');
+  await provider(false);
+  const renewed=await issue(false);
+  assert.equal(dav(renewed).status,207);
+  assert.equal(dav(providerPair).status,401);
+  assert.equal(dav(renewed,false,'GET',path).status,404);
+  console.log('Passed restored issuer and subject, independent WebAuthn and authorization separation');
 }
