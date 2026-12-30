@@ -137,6 +137,55 @@ class FileTreeIT {
     assertThat(jdbc.queryForObject("SELECT used FROM public.file_quota WHERE owner_id=?",Long.class,alice)).isEqualTo(13);
     assertThat(jdbc.queryForObject("SELECT count(*) FROM public.file_versions WHERE owner_id=?",Integer.class,alice)).isEqualTo(2);
   }
+  private Instant created(String path) throws Exception {
+    String body="<propfind xmlns='DAV:'><prop><creationdate/></prop></propfind>";
+    var response=sendAs("PROPFIND",path,body,aliceAuth,"Depth","0");
+    assertThat(response.statusCode()).isEqualTo(207);
+    var xml=org.busystack.dav.protocol.DavXml.parse(response.body().getBytes(StandardCharsets.UTF_8));
+    return Instant.parse(xml.getElementsByTagNameNS("DAV:","creationdate").item(0).getTextContent());
+  }
+
+  @Test
+  void creationTimeFollowsIdentityAcrossWritesMovesCopiesSearchAndSync() throws Exception {
+    String base="https://calendar.example/team/dav/stamps/";
+    assertThat(sendAs("MKCOL","/stamps/","",aliceAuth).statusCode()).isEqualTo(201);
+    var directory=created("/stamps/");
+    assertThat(sendAs("PUT","/stamps/a","one",aliceAuth).statusCode()).isEqualTo(201);
+    var original=created("/stamps/a");
+    assertThat(original).isAfterOrEqualTo(directory);
+    assertThat(sendAs("PUT","/stamps/a","two",aliceAuth).statusCode()).isEqualTo(204);
+    assertThat(sendAs("MOVE","/stamps/a","",aliceAuth,"Destination",base+"b").statusCode()).isEqualTo(201);
+    assertThat(created("/stamps/b")).isEqualTo(original);
+    assertThat(sendAs("COPY","/stamps/b","",aliceAuth,"Destination",base+"c").statusCode()).isEqualTo(201);
+    var copy=created("/stamps/c");
+    assertThat(copy).isAfter(original);
+    assertThat(created("/stamps/")).isEqualTo(directory);
+    var patch="<propertyupdate xmlns='DAV:'><set><prop><creationdate>2000-01-01T00:00:00Z"
+        +"</creationdate></prop></set></propertyupdate>";
+    assertThat(sendAs("PROPPATCH","/stamps/b",patch,aliceAuth).body()).contains("403 Forbidden");
+    String report="<sync-collection xmlns='DAV:'><sync-token/><sync-level>1</sync-level>"
+        +"<prop><creationdate/></prop></sync-collection>";
+    var snapshot=sendAs("REPORT","/stamps/",report,aliceAuth,"Depth","0");
+    assertThat(snapshot.statusCode()).isEqualTo(207);
+    assertThat(snapshot.body()).containsSubsequence("/stamps/b",original.toString(),"/stamps/c",copy.toString());
+    var prop="<prop><creationdate/></prop>";
+    var query="<searchrequest xmlns='DAV:'><basicsearch><select>"+prop+"</select>"
+        +"<from><scope><href/><depth>1</depth></scope></from><where><and>"
+        +"<is-defined>"+prop+"</is-defined><gte>"+prop+"<literal>"+original+"</literal></gte>"
+        +"</and></where><orderby><order>"+prop+"<descending/></order></orderby></basicsearch></searchrequest>";
+    var matches=sendAs("SEARCH","/stamps/",query,aliceAuth);
+    assertThat(matches.statusCode()).isEqualTo(207);
+    assertThat(matches.body()).containsSubsequence("/stamps/c",copy.toString(),"/stamps/b",original.toString());
+    // A V7 node has no creation time. Neither a version nor the migration clock supplies it.
+    assertThat(jdbc.update("UPDATE public.file_nodes SET born_at=NULL WHERE owner_id=? AND name='c'",alice))
+        .isOne();
+    var missing=sendAs("PROPFIND","/stamps/c","<propfind xmlns='DAV:'>"+prop+"</propfind>",
+        aliceAuth,"Depth","0");
+    assertThat(missing.body()).contains("404 Not Found");
+    assertThat(sendAs("SEARCH","/stamps/",query.replace("<gte>"+prop+"<literal>"+original
+        +"</literal></gte>",""),aliceAuth).body()).contains("/stamps/b").doesNotContain("/stamps/c");
+  }
+
   @Test
   void copyMoveAndUnmappedLockRespectNamespaceAndQuota() throws Exception {
     var base="https://calendar.example/team/dav";

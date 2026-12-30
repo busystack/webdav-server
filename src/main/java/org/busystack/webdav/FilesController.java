@@ -322,6 +322,7 @@ class FilesController {
     var prop=selection==null?null:child(selection,DAV,"prop");
     boolean names=selection!=null&&child(selection,DAV,"propname")!=null;
     Set<QName> valid=FileProperties.live(node.folder());
+    if(node.created()==null)valid.remove(d("creationdate"));
     var dead=PropertyUpdate.decode(node.dead());
     valid.addAll(dead.keySet());
     Set<QName> wanted=new LinkedHashSet<>();
@@ -360,6 +361,7 @@ class FilesController {
                 add(add(add(reports,d("supported-report")),d("report")),report);
             if(node.folder())add(add(add(reports,d("supported-report")),d("report")),d("sync-collection"));
           }
+          case "creationdate" -> text(values,key,node.created().toString());
           case "displayname" -> text(values,key,path.isEmpty()?"Files":node.name());
           case "resourcetype" -> {var type=add(values,key);if(node.folder())add(type,d("collection"));}
           case "getetag" -> text(values,key,node.etag());

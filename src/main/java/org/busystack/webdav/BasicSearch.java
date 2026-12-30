@@ -13,6 +13,7 @@ final class BasicSearch {
   private static final Map<String,String> FIELDS=Map.of(
       "displayname","(CASE WHEN n.parent_id IS NULL THEN COALESCE(n.label,'Files') ELSE COALESCE(n.label,n.name) END) COLLATE \"C\"",
       "getcontentlength","b.bytes",
+      "creationdate","n.born_at",
       "getcontenttype","v.media_type COLLATE \"C\"",
       "getlastmodified","date_trunc('second',v.created_at)",
       "getetag","(chr(34) || v.id::text || chr(34)) COLLATE \"C\"");
@@ -138,7 +139,7 @@ final class BasicSearch {
           if(!literal.matches("[0-9]{1,19}"))throw invalid();
           yield Long.parseLong(literal);
         }
-        case "getlastmodified" -> OffsetDateTime.parse(literal);
+        case "creationdate","getlastmodified" -> OffsetDateTime.parse(literal);
         default -> literal;
       });
     }catch(NumberFormatException|java.time.DateTimeException malformed){throw invalid();}
@@ -150,6 +151,7 @@ final class BasicSearch {
     var item = single(prop);
     if (!children(item).isEmpty()) throw invalid();
     var key = name(item);
+    if (key.equals(d("creationdate"))) return "(n.born_at IS NOT NULL)";
     boolean folder = FileProperties.live(true).contains(key);
     boolean file = FileProperties.live(false).contains(key);
     if (folder || file) return folder && file ? "TRUE" : folder ? "n.folder" : "(NOT n.folder)";
@@ -173,7 +175,7 @@ final class BasicSearch {
       add(add(prop,d("prop")),d(name));
       var type = switch(name) {
         case "getcontentlength" -> "unsignedLong";
-        case "getlastmodified" -> "dateTime";
+        case "creationdate","getlastmodified" -> "dateTime";
         default -> "string";
       };
       add(add(prop,d("datatype")),new javax.xml.namespace.QName("http://www.w3.org/2001/XMLSchema",type));

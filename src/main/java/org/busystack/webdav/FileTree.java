@@ -24,7 +24,7 @@ import org.springframework.transaction.support.TransactionTemplate;
 @Service
 class FileTree {
   record Node(UUID id,UUID parent,String name,boolean folder,long revision,UUID version,
-              UUID blob,long length,String type,Instant modified,byte[] dead) {
+              UUID blob,long length,String type,Instant modified,Instant created,byte[] dead) {
     String etag(){return version==null?null:"\""+version+"\"";}
     String token(){return "urn:busystack:files:"+id+":"+revision;}
   }
@@ -95,11 +95,13 @@ class FileTree {
   }
 
   private Node row(ResultSet rs,int index)throws SQLException {
-    var created=rs.getTimestamp("created_at");
+    var born=rs.getTimestamp("born_at");
+    var modified=rs.getTimestamp("created_at");
     return new Node(rs.getObject("id",UUID.class),rs.getObject("parent_id",UUID.class),
         rs.getString("name"),rs.getBoolean("folder"),rs.getLong("revision"),
         rs.getObject("current_version",UUID.class),rs.getObject("object_id",UUID.class),
-        rs.getLong("bytes"),rs.getString("media_type"),created==null?null:created.toInstant(),rs.getBytes("dead"));
+        rs.getLong("bytes"),rs.getString("media_type"),modified==null?null:modified.toInstant(),
+        born==null?null:born.toInstant(),rs.getBytes("dead"));
   }
 
   void requireCurrent(UUID owner) {
@@ -671,9 +673,10 @@ class FileTree {
     for(var name:names.subList(0,Math.min(names.size(),limit))){
       Node item=db.queryForObject("""
           SELECT c.node_id AS id,c.parent_id,c.name,c.version_id IS NULL AS folder,
-            COALESCE(c.folder_revision,0) AS revision,c.version_id AS current_version,c.dead,
+            COALESCE(c.folder_revision,0) AS revision,c.version_id AS current_version,c.dead,n.born_at,
             v.created_at,v.media_type,v.object_id,COALESCE(b.bytes,v.purged_bytes) AS bytes
-          FROM public.file_changes c LEFT JOIN public.file_versions v ON v.id=c.version_id
+          FROM public.file_changes c LEFT JOIN public.file_nodes n ON n.id=c.node_id
+          LEFT JOIN public.file_versions v ON v.id=c.version_id
           LEFT JOIN public.file_objects b ON b.id=v.object_id
           WHERE c.parent_id=? AND c.name=? AND c.revision<=? ORDER BY c.revision DESC LIMIT 1
           """,(rs,n)->rs.getObject("id")==null?null:row(rs,n),folder.id(),name,page.through());

@@ -23,7 +23,7 @@ final class FileProperties {
   }
 
   static Set<QName> live(boolean folder) {
-    var keys = new LinkedHashSet<>(List.of(d("resourcetype"), d("displayname"),
+    var keys = new LinkedHashSet<>(List.of(d("resourcetype"), d("displayname"), d("creationdate"),
         d("supportedlock"), d("lockdiscovery"), d("quota-used-bytes"), d("quota-available-bytes"),
         d("supported-method-set"), d("supported-query-grammar-set"), d("owner"), d("current-user-principal"),
         d("principal-collection-set"), d("supported-report-set")));
