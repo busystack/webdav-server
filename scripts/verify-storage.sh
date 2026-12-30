@@ -51,6 +51,6 @@ ready
 ./mvnw -B -ntp clean verify
 docker restart "$name" >/dev/null
 ready
-count=$(aws --endpoint-url "$GARAGE_ENDPOINT" s3api list-objects-v2 --bucket objects --prefix objects/ --query KeyCount --output text)
+count=$(aws --endpoint-url "$GARAGE_ENDPOINT" s3api list-objects-v2 --bucket objects --prefix objects/ --no-paginate --query 'length(Contents || `[]`)' --output text)
 test "$count" -ge 2
 test "$(aws --endpoint-url "$GARAGE_ENDPOINT" s3api list-multipart-uploads --bucket objects --query 'length(Uploads || `[]`)' --output text)" = 0
