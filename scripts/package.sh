@@ -30,7 +30,8 @@ cp scripts/s3-snapshot.py scripts/{init-db,initialize,backup,restore}.sh "$out/s
 cp target/classes/META-INF/sbom/application.cdx.json "$out/"
 mkdir -p "$out/docs"
 cp README.md "$out/docs/GETTING_STARTED.md"
+cp docs/conformance.md "$out/docs/"
 echo "BUSYSTACK_APPLICATION_IMAGE=$image" > "$out/image.env"
 docker inspect --format '{{.Id}}' "$image" > "$out/image.id"
 echo "$revision" > "$out/SOURCE"
-(cd "$out" && sha256sum "$jar" image.* compose.yaml scripts/*.sh scripts/*.py docs/GETTING_STARTED.md README.md LICENSE NOTICE THIRD-PARTY-NOTICES SOURCE application.cdx.json openapi.json > SHA256SUMS)
+(cd "$out" && sha256sum "$jar" image.* compose.yaml scripts/*.sh scripts/*.py docs/*.md README.md LICENSE NOTICE THIRD-PARTY-NOTICES SOURCE application.cdx.json openapi.json > SHA256SUMS)

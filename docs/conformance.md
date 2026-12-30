@@ -1,0 +1,61 @@
+# WebDAV implementation and test matrix
+
+This tracks the development candidate. A row maps an obligation to a test
+and describes its scope. Use the CI run for the exact commit as the pass
+record. Missing rows and partial coverage remain open for release review.
+
+Run `./mvnw clean verify` with the staged common repository as described in
+the README. `FileTreeIT` runs an HTTPS server at /team with
+PostgreSQL 18.6 and local application credentials. GarageIT inherits these tests using the pinned S3 fixture.
+The separate package tests load the built image. The browser fixture uses
+a trusted test CA, Chromium, virtual WebAuthn and a single TLS connector.
+It starts without a provider, then adds the pinned Keycloak realm.
+
+## Shared requirements
+
+| Reference and decision | Implementation and observable result | Executable evidence |
+| --- | --- | --- |
+| [RFC 9110 §§8,13](https://www.rfc-editor.org/rfc/rfc9110), [RFC 4918 §10.4](https://www.rfc-editor.org/rfc/rfc4918#section-10.4) | FilesController, HttpConditions and DavIf evaluate validators and token conditions. A stale write returns 412 without publication. | streamConditionLockAndRetainedQuota |
+| RFC 4918 §§8,9.1,9.2,13,14 | FilesController, DavXml and PropertyUpdate handle namespace-qualified properties, ordered changes and per-property failures. A protected update rolls back sibling changes. | deadPropertyAtomicityAndSyncRetryAfterMove |
+| [RFC 5689 §3](https://www.rfc-editor.org/rfc/rfc5689#section-3) | ExtendedMkcol applies ordered set operations atomically. A bad property prevents creation. OPTIONS includes extended-mkcol. | extendedCollectionCreationCommitsAllPropertiesOrNone |
+| [RFC 3744 §§3–9](https://www.rfc-editor.org/rfc/rfc3744), [RFC 5397 §3](https://www.rfc-editor.org/rfc/rfc5397#section-3) | PrincipalDirectory, DavAcl and FileAccess resolve current user, visible principals, owner and group grants. Unreadable resources give 404. The supported ACL subset is positive grants with protected owner. | sharedFolderBoundsSearchWritesLockOwnershipAndPagedTokens |
+| [RFC 3253 §3.8](https://www.rfc-editor.org/rfc/rfc3253#section-3.8), RFC 3744 §9 | ExpandProperty and PrincipalDirectory restrict expansion to local authorized hrefs. Principal search requires Depth 0. | expandsOnlyAuthorizedHrefsAndRestrictsPrincipalSearch |
+| [RFC 6578 §§2–3](https://www.rfc-editor.org/rfc/rfc6578) | SyncWindow and FileTree fix the through revision across retries. 207 includes a 507 response when another page is needed. Revoked readers cannot resume. | deadPropertyAtomicityAndSyncRetryAfterMove, sharedFolderBoundsSearchWritesLockOwnershipAndPagedTokens |
+| RFC 4918 §20.1, [RFC 7616 §§3,5](https://www.rfc-editor.org/rfc/rfc7616), [RFC 7617 §2](https://www.rfc-editor.org/rfc/rfc7617#section-2) | The current Digest profile uses RFC 7616, which obsoletes RFC 2617. DavDigest requires explicit enablement on HTTPS with separate SHA-256 credentials. Basic uses its own application secret. No MD5. Nonce state is process-local. | qualification/browser/passkeys.mjs, common DavDigestIT and SpringDigestIT |
+| Local and optional upstream sign-in | AccountHome and common identity services require local MFA, preserve the linked UUID, revoke previous credentials and check federation freshness. Browser cookies alone cannot authorize DAV. | scripts/verify-browser.sh and qualification/browser/passkeys.mjs |
+
+## File service
+
+| Reference and decision | Implementation and observable result | FileTreeIT and GarageIT method |
+| --- | --- | --- |
+| RFC 9110 §§13–15 | FilesController uses bounded streaming, long lengths and single byte ranges. If-Range mismatch returns the complete representation. A start beyond the end gives 416. | streamConditionLockAndRetainedQuota, streamAcrossSignedIntegerBoundaryAndVerifyFullRepresentation |
+| RFC 4918 §§6,7,9.8–9.11 | FileTree evaluates source, destination, overwrite and lock requirements. A new lock on an unmapped URI creates an empty file. Missing required tokens prevent publication. | copyMoveAndUnmappedLockRespectNamespaceAndQuota, streamConditionLockAndRetainedQuota |
+| [RFC 4331 §§3–6](https://www.rfc-editor.org/rfc/rfc4331) | FileTree accounts for retained versions, trash and pending reservations. Logical copies accrue separate charges. | streamConditionLockAndRetainedQuota, historyRestoreAndTrashPurgeKeepCopiesAlive |
+| [RFC 5323 §§2–5](https://www.rfc-editor.org/rfc/rfc5323) | BasicSearch exposes a fixed searchable vocabulary, parameterized single-scope comparisons, boolean operators, LIKE, sorting and result limits. The arbiter returns 507 in a 207 for truncation. | schemaScopedOrderingAndTruncationDoNotLeakOtherAccounts, sharedFolderBoundsSearchWritesLockOwnershipAndPagedTokens |
+| [tus 1.0.0](https://tus.io/protocols/resumable-upload) | Uploads uses exclusive offset updates, immutable segments and explicit conditional publication. A competing offset fails. Destination changes preserve the completed upload for a bounded retry. | durableOffsetsConcurrentPatchAndSeparateConditionalPublication |
+| [RFC 9457](https://www.rfc-editor.org/rfc/rfc9457) and bundled OpenAPI | RetentionController and Uploads implement versioned product APIs. Restoring a previous file creates another revision. Trash is absent from the DAV tree. | historyRestoreAndTrashPurgeKeepCopiesAlive, durableOffsetsConcurrentPatchAndSeparateConditionalPublication |
+
+## Qualification boundary
+
+The ordinary litmus suites in qualification/litmus exercise the packaged
+HTTPS endpoint separately. The script treats a skipped case or failed suite
+as a failure. No network traces or device files belong in CI artifacts.
+
+Run scripts/verify-package.sh for filesystem recovery and
+scripts/verify-storage.sh --verify-package for two isolated Garage instances.
+Both require a stopped source application during backup. They check retained
+and current data, grants, properties and credential invalidation.
+
+[Run 52747799895](https://github.com/busystack/webdav-server/actions/runs/52747799895)
+measured one application process, one PostgreSQL instance and local Docker
+storage, with a 256 MiB heap and a 2,147,483,703 byte sparse source. The
+filesystem took 14.466 s for PUT and 4.731 s for the range and full GET.
+Garage took 15.231 s and 5.550 s respectively. Both downloads matched the
+source SHA-256. These single-run measurements include client overhead.
+The independent litmus stage in that run failed at client authentication.
+
+Further evidence is needed for simultaneous processes on one durable
+directory, restart at every transfer and cleanup boundary, lock expiry,
+quota races, all SEARCH grammar and ACL rules, Class 3, and the complete
+normative and errata review. Keep a single Digest instance. Automatic
+failover, DeltaV and binding methods are outside the advertised service.

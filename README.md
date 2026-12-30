@@ -3,6 +3,8 @@
 Development branch for a standalone service. No official release or
 full protocol qualification is available yet.
 
+The [conformance matrix](docs/conformance.md) maps behavior to tests and records open qualification work.
+
 ## Build
 
 Use Temurin 25, Docker and the checked-in Maven wrapper. The GitHub workflow

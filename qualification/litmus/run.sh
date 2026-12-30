@@ -17,7 +17,8 @@ if grep -Eiq 'SKIPPED|^.*:[[:space:]]*SKIP( |$)' /tmp/results; then
   exit 1
 fi
 if [[ "$result" != 0 ]]; then
-  grep -E 'FAIL|WARNING|WARNING:|FAILED|^ERROR:' /tmp/results | cut -c1-180 || true
+  # Keep failures diagnosable without dumping headers, bodies or the device.
+  awk '/FAIL|^ERROR:/ {print substr($0,1,300)}' /tmp/results || true
   exit "$result"
 fi
 echo 'All ordinary litmus suites completed.'
