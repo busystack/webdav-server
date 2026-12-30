@@ -31,7 +31,8 @@ import org.w3c.dom.Element;
     webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT,
     properties = {
       "busystack.public-base-url=https://calendar.example/team",
-      "busystack.issuer=https://calendar.example/team"
+      "busystack.issuer=https://calendar.example/team",
+      "busystack.dav.digest-enabled=true"
     })
 @org.springframework.test.annotation.DirtiesContext(
     classMode = org.springframework.test.annotation.DirtiesContext.ClassMode.AFTER_CLASS)

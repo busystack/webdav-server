@@ -23,7 +23,10 @@ final class S3Blobs implements BlobStore, AutoCloseable {
       @Value("${busystack.s3.region}") String region,
       @Value("${busystack.s3.bucket}") String bucket) {
     this.bucket=bucket;
-    client=S3Client.builder().forcePathStyle(true).endpointOverride(endpoint)
+    client=S3Client.builder().serviceConfiguration(
+        software.amazon.awssdk.services.s3.S3Configuration.builder()
+            .pathStyleAccessEnabled(true).chunkedEncodingEnabled(false).build())
+        .endpointOverride(endpoint)
         .region(Region.of(region)).build();
   }
 
@@ -34,6 +37,7 @@ final class S3Blobs implements BlobStore, AutoCloseable {
     int size=input.readNBytes(block,0,BLOCK);
     long length=0;
     if(size==0){
+      if(expected>0)throw new EOFException("Short upload");
       client.putObject(r->r.bucket(bucket).key(path).ifNoneMatch("*"),RequestBody.empty());
     } else {
       String upload=client.createMultipartUpload(r->r.bucket(bucket).key(path)).uploadId();
@@ -52,7 +56,7 @@ final class S3Blobs implements BlobStore, AutoCloseable {
           size=input.readNBytes(block,0,BLOCK);
         }
         if(expected>=0&&length!=expected)throw new EOFException("Short upload");
-        client.completeMultipartUpload(r->r.bucket(bucket).key(path).uploadId(upload)
+        client.completeMultipartUpload(r->r.bucket(bucket).key(path).uploadId(upload).ifNoneMatch("*")
             .multipartUpload(m->m.parts(parts)));
         complete=true;
       }finally{
