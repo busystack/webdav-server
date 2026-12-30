@@ -224,6 +224,9 @@ try {
   assert.equal(dav(digest,true).status,401);
   // Neon selects the SHA-256 Digest challenge on this HTTPS deployment.
   // The two mechanisms have separate credentials and cannot share a verifier.
+  const basicPeer=await issue(false);
+  assert.equal(dav(basicPeer).status,207);
+  writeFileSync('/handoff/replicas',basicPeer.join('\n')+'\n',{mode:0o600});
   const device=await issue(true);
   assert.equal(dav(device,true).status,207);
   writeFileSync('/handoff/device',device.join('\n')+'\n',{mode:0o600});

@@ -36,7 +36,9 @@ final class BasicSearch {
 
   private static String field(Element element){
     if(!is(element,DAV,"prop"))throw invalid();
-    var key=name(single(element));
+    var item=single(element);
+    if(!children(item).isEmpty())throw invalid();
+    var key=name(item);
     if(!DAV.equals(key.getNamespaceURI())||!FIELDS.containsKey(key.getLocalPart()))throw invalid();
     return key.getLocalPart();
   }
@@ -117,8 +119,9 @@ final class BasicSearch {
       var terms=args.stream().map(term->condition(term,level+1)).toList();
       return "("+String.join(name.equals("and")?" AND ":" OR ",terms)+")";
     }
-    if(name.equals("is-defined"))return "("+FIELDS.get(field(single(op)))+" IS NOT NULL)";
+    if(name.equals("is-defined"))return defined(single(op));
     if(!OPS.containsKey(name)||args.size()!=2||!is(args.getLast(),DAV,"literal"))throw invalid();
+    if(!children(args.getLast()).isEmpty())throw invalid();
     sensitive(op);
     var property=field(args.getFirst());
     var literal=scalarText(args.getLast());
@@ -142,12 +145,38 @@ final class BasicSearch {
     return "("+FIELDS.get(property)+" "+OPS.get(name)+" ?)";
   }
 
+  private String defined(Element prop) {
+    if (!is(prop, DAV, "prop")) throw invalid();
+    var item = single(prop);
+    if (!children(item).isEmpty()) throw invalid();
+    var key = name(item);
+    boolean folder = FileProperties.live(true).contains(key);
+    boolean file = FileProperties.live(false).contains(key);
+    if (folder || file) return folder && file ? "TRUE" : folder ? "n.folder" : "(NOT n.folder)";
+    if (DAV.equals(key.getNamespaceURI())) return "FALSE";
+    // XPath stays fixed. Namespaces and local names are ordinary JDBC values.
+    values.add(key.getNamespaceURI());
+    values.add(key.getLocalPart());
+    return """
+        EXISTS (SELECT FROM XMLTABLE('/*/*'
+            PASSING xmlparse(document COALESCE(convert_from(n.dead,'UTF8'),'<prop/>'))
+            COLUMNS uri text PATH 'namespace-uri(.)', local_name text PATH 'local-name(.)') AS p
+            WHERE p.uri=? AND p.local_name=?)
+        """;
+  }
+
   static void describe(Element response){
     var schema=add(add(response,d("query-schema")),d("basicsearchschema"));
     var properties=add(schema,d("properties"));
     for(var name:new TreeSet<>(FIELDS.keySet())){
       var prop=add(properties,d("propdesc"));
       add(add(prop,d("prop")),d(name));
+      var type = switch(name) {
+        case "getcontentlength" -> "unsignedLong";
+        case "getlastmodified" -> "dateTime";
+        default -> "string";
+      };
+      add(add(prop,d("datatype")),new javax.xml.namespace.QName("http://www.w3.org/2001/XMLSchema",type));
       for(var attr:List.of("searchable","selectable","sortable"))add(prop,d(attr));
     }
     var others=add(properties,d("propdesc"));

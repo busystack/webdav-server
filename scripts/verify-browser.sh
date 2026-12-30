@@ -64,6 +64,11 @@ docker run --network host --rm -v "$dir/fixture:/fixture:ro" -v "$dir/handoff:/h
   -e BUSYSTACK_BROWSER_CA_FILE=/fixture/ca.pem -e NODE_EXTRA_CA_CERTS=/fixture/ca.pem \
   -e BUSYSTACK_BROWSER_URL="$BUSYSTACK_PUBLIC_BASE_URL" "$browser"
 
+# The host reads only the ephemeral Basic pair through a pipe, never an argument or a log.
+replica_status=0
+docker run --rm -v "$dir/handoff:/handoff:ro" --entrypoint cat "$browser" /handoff/replicas |
+  python3 "$source_root/qualification/storage/replicas.py" || replica_status=$?
+
 litmus="local/webdav-litmus:${GITHUB_RUN_ID:?}"
 docker build -t "$litmus" "$source_root/qualification/litmus"
 litmus_status=0
@@ -118,4 +123,5 @@ scenario outage
 # Advance only the disposable login timestamp past the configured freshness window.
 sql "UPDATE public.external_identities SET last_verified_at=now()-interval '6 minutes'"
 scenario expired
+if (( replica_status )); then exit "$replica_status"; fi
 exit "$litmus_status"

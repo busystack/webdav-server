@@ -29,16 +29,20 @@ It starts without a provider, then adds the pinned Keycloak realm.
 | Reference and decision | Implementation and observable result | FileTreeIT and GarageIT method |
 | --- | --- | --- |
 | RFC 9110 §§13–15 | FilesController uses bounded streaming, long lengths and single byte ranges. If-Range mismatch returns the complete representation. A start beyond the end gives 416. | streamConditionLockAndRetainedQuota, streamAcrossSignedIntegerBoundaryAndVerifyFullRepresentation |
-| RFC 4918 §§6,7,9.8–9.11 | FileTree evaluates source, destination, overwrite and lock requirements. A new lock on an unmapped URI creates an empty file. Missing required tokens prevent publication. | copyMoveAndUnmappedLockRespectNamespaceAndQuota, streamConditionLockAndRetainedQuota |
+| RFC 4918 §§6,7,9.8–9.11 | FileTree evaluates source, destination, overwrite and lock requirements. A new lock on an unmapped URI creates an empty file. Missing required tokens prevent publication. | copyMoveAndUnmappedLockRespectNamespaceAndQuota, indirectRefreshKeepsTheRootAndOverwriteCanReplaceACollection, streamConditionLockAndRetainedQuota |
 | [RFC 4331 §§3–6](https://www.rfc-editor.org/rfc/rfc4331) | FileTree accounts for retained versions, trash and pending reservations. Logical copies accrue separate charges. | streamConditionLockAndRetainedQuota, historyRestoreAndTrashPurgeKeepCopiesAlive |
-| [RFC 5323 §§2–5](https://www.rfc-editor.org/rfc/rfc5323) | BasicSearch exposes a fixed searchable vocabulary, parameterized single-scope comparisons, boolean operators, LIKE, sorting and result limits. The arbiter returns 507 in a 207 for truncation. | schemaScopedOrderingAndTruncationDoNotLeakOtherAccounts, sharedFolderBoundsSearchWritesLockOwnershipAndPagedTokens |
+| [RFC 5323 §§2–5](https://www.rfc-editor.org/rfc/rfc5323) | BasicSearch exposes a fixed searchable vocabulary, parameterized single-scope comparisons, boolean operators, LIKE, sorting and result limits. The arbiter returns 507 in a 207 for truncation. | schemaScopedOrderingAndTruncationDoNotLeakOtherAccounts, searchAgreesWithPropfindOnDefinedPropertiesAndOrdersBoundComparisons, sharedFolderBoundsSearchWritesLockOwnershipAndPagedTokens |
 | [tus 1.0.0](https://tus.io/protocols/resumable-upload) | Uploads uses exclusive offset updates, immutable segments and explicit conditional publication. A competing offset fails. Destination changes preserve the completed upload for a bounded retry. | durableOffsetsConcurrentPatchAndSeparateConditionalPublication |
 | [RFC 9457](https://www.rfc-editor.org/rfc/rfc9457) and bundled OpenAPI | RetentionController and Uploads implement versioned product APIs. Restoring a previous file creates another revision. Trash is absent from the DAV tree. | historyRestoreAndTrashPurgeKeepCopiesAlive, durableOffsetsConcurrentPatchAndSeparateConditionalPublication |
 
 ## Qualification boundary
 
 The ordinary litmus suites in qualification/litmus exercise the packaged
-HTTPS endpoint separately. The script treats a skipped case or failed suite
+HTTPS endpoint separately. Basic, copymove, props and locks connect over
+TLS directly. The upstream http suite requires a raw socket for expect100,
+so http_tls.py forwards bytes from a temporary loopback port over a verified
+TLS connection. The adapter parses no requests and generates no responses.
+The script treats a skipped case or failed suite
 as a failure. No network traces or device files belong in CI artifacts.
 
 Run scripts/verify-package.sh for filesystem recovery and
@@ -54,8 +58,9 @@ Garage took 15.231 s and 5.550 s respectively. Both downloads matched the
 source SHA-256. These single-run measurements include client overhead.
 The independent litmus stage in that run failed at client authentication.
 
-Further evidence is needed for simultaneous processes on one durable
-directory, restart at every transfer and cleanup boundary, lock expiry,
-quota races, all SEARCH grammar and ACL rules, Class 3, and the complete
+qualification/storage/replicas.py exercises shared storage, writer and quota
+races, durable locks and interrupted publication over HTTPS. Further evidence
+is needed for every transfer and cleanup boundary, expiry, all SEARCH
+grammar and ACL rules, Class 3, and the complete
 normative and errata review. Keep a single Digest instance. Automatic
 failover, DeltaV and binding methods are outside the advertised service.

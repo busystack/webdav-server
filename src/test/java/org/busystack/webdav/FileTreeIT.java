@@ -458,4 +458,69 @@ class FileTreeIT {
     assertThat(sendAs("OPTIONS",path,"",aliceAuth).headers().firstValue("DAV").orElseThrow())
         .contains("extended-mkcol");
   }
+
+  @Test
+  void searchAgreesWithPropfindOnDefinedPropertiesAndOrdersBoundComparisons() throws Exception {
+    assertThat(sendAs("MKCOL","/set/","",aliceAuth).statusCode()).isEqualTo(201);
+    for (String member : List.of("one", "two", "three"))
+      assertThat(sendAs("PUT","/set/"+member,member,aliceAuth).statusCode()).isEqualTo(201);
+    String patch="<propertyupdate xmlns='DAV:' xmlns:p='urn:text'><set><prop>"
+        +"<p:empty/><displayname>Item_1</displayname></prop></set></propertyupdate>";
+    assertThat(sendAs("PROPPATCH","/set/one",patch,aliceAuth).body()).contains("200 OK");
+    assertThat(sendAs("PROPPATCH","/set/two",patch.replace("urn:text","urn:other")
+        .replace("Item_1","ItemA1"),aliceAuth).body()).contains("200 OK");
+    String scope="<scope><href>set/</href><depth>1</depth></scope>";
+    String size="<prop><getcontentlength/></prop>";
+    String title="<prop><displayname/></prop>";
+    String query="<searchrequest xmlns='DAV:' xmlns:p='urn:text'><basicsearch><select><prop>"
+        +"<displayname/><p:empty/></prop></select><from>"+scope+"</from><where><and>"
+        +"<is-defined><prop><p:empty/></prop></is-defined>"
+        +"<is-defined>"+size+"</is-defined><like>"+title+"<literal>Item\\_%</literal></like>"
+        +"<or><eq>"+size+"<literal>3</literal></eq><lt>"+size+"<literal>1</literal></lt></or>"
+        +"<gte>"+size+"<literal>3</literal></gte><lte>"+size+"<literal>3</literal></lte>"
+        +"</and></where><orderby><order>"+size+"</order><order>"+title
+        +"<descending/></order></orderby></basicsearch></searchrequest>";
+    var result=sendAs("SEARCH","/",query,aliceAuth,"Content-Type","text/xml;charset=UTF-8");
+    assertThat(result.statusCode()).isEqualTo(207);
+    assertThat(result.body()).contains("/set/one","Item_1","urn:text").doesNotContain("/set/two","/set/three");
+    String ordered=query.replaceFirst("<where>.*?</where>",
+        "<where><is-defined><prop><resourcetype/></prop></is-defined></where>")
+        .replace("<p:empty/>","<getcontentlength/>");
+    var sorted=sendAs("SEARCH","/",ordered,aliceAuth).body();
+    assertThat(sorted).containsSubsequence("/set/</","/set/two","/set/one","/set/three");
+    assertThat(sendAs("SEARCH","/",query.replace(scope,scope+scope),aliceAuth).body())
+        .contains("search-multiple-scope-supported");
+    assertThat(sendAs("SEARCH","/",query.replace("set/","missing/"),aliceAuth).body())
+        .contains("search-scope-valid");
+    assertThat(sendAs("SEARCH","/",query.replace("basicsearch","unsupported"),aliceAuth).body())
+        .contains("search-grammar-supported");
+    assertThat(sendAs("SEARCH","/",query.replace("<literal>3","<literal><invalid/>3"),aliceAuth)
+        .statusCode()).isEqualTo(422);
+    assertThat(sendAs("SEARCH","/",query,aliceAuth,"Content-Type","application/json")
+        .statusCode()).isEqualTo(415);
+  }
+
+  @Test
+  void indirectRefreshKeepsTheRootAndOverwriteCanReplaceACollection() throws Exception {
+    String destination="https://calendar.example/team/dav/destination/";
+    String info="<lockinfo xmlns='DAV:'><lockscope><exclusive/></lockscope>"
+        +"<locktype><write/></locktype></lockinfo>";
+    for(String operation:List.of("COPY","MOVE")) {
+      assertThat(sendAs("MKCOL","/destination/","",aliceAuth).statusCode()).isEqualTo(201);
+      assertThat(sendAs("PUT","/destination/child","abc",aliceAuth).statusCode()).isEqualTo(201);
+      if ("COPY".equals(operation)) assertThat(sendAs("PUT","/file","replacement",aliceAuth).statusCode()).isEqualTo(201);
+      var held=sendAs("LOCK","/destination/",info,aliceAuth,"Depth","infinity");
+      var token=held.headers().firstValue("Lock-Token").orElseThrow();
+      var refresh=sendAs("LOCK","/destination/child","",aliceAuth,"If","("+token+")");
+      assertThat(refresh.statusCode()).isEqualTo(200);
+      assertThat(refresh.body()).contains("lockroot",destination);
+      assertThat(sendAs(operation,"/file","",aliceAuth,"Destination",destination).statusCode()).isEqualTo(423);
+      assertThat(sendAs("UNLOCK","/destination/","",aliceAuth,"Lock-Token",token).statusCode()).isEqualTo(204);
+      assertThat(sendAs(operation,"/file","",aliceAuth,"Destination",destination,"Overwrite","F")
+          .statusCode()).isEqualTo(412);
+      assertThat(sendAs(operation,"/file","",aliceAuth,"Destination",destination).statusCode()).isEqualTo(204);
+      assertThat(sendAs("GET","/destination","",aliceAuth).body()).isEqualTo("replacement");
+      assertThat(sendAs("DELETE","/destination","",aliceAuth).statusCode()).isEqualTo(204);
+    }
+  }
 }

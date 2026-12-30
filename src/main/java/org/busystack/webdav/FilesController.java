@@ -109,6 +109,10 @@ class FilesController {
           response.setHeader("DASL","<DAV:basicsearch>");
         }
         case "SEARCH" -> {
+          response.setHeader("Cache-Control","no-store");
+          String type=request.getContentType();
+          if(type!=null&&!Set.of("text/xml","application/xml").contains(
+              type.split(";",2)[0].trim().toLowerCase(java.util.Locale.ROOT))) throw new DavException(415,null);
           var input=parse(request.getInputStream().readNBytes(MAX_REQUEST+1));
           xml(response,207,tree.search(owner,path,request,input,(root,item,parts,props,quota)->properties(owner,root,item,parts,props,quota)));
         }
@@ -273,15 +277,9 @@ class FilesController {
     text(response,d("href"),tree.href(path,node.folder()));
     var prop=selection==null?null:child(selection,DAV,"prop");
     boolean names=selection!=null&&child(selection,DAV,"propname")!=null;
-    Set<QName> valid=new LinkedHashSet<>(List.of(d("resourcetype"),d("displayname"),
-        d("supportedlock"),d("lockdiscovery"),d("quota-used-bytes"),d("quota-available-bytes")));
+    Set<QName> valid=FileProperties.live(node.folder());
     var dead=PropertyUpdate.decode(node.dead());
     valid.addAll(dead.keySet());
-    valid.addAll(DavAcl.PROPERTIES);
-    valid.add(d("supported-query-grammar-set"));
-    valid.addAll(List.of(d("owner"),d("current-user-principal"),d("principal-collection-set"),d("supported-report-set")));
-    if(node.folder())valid.add(d("sync-token"));
-    if(!node.folder())valid.addAll(List.of(d("getcontentlength"),d("getcontenttype"),d("getlastmodified"),d("getetag")));
     Set<QName> wanted=new LinkedHashSet<>();
     if(prop!=null)for(var item:children(prop))wanted.add(name(item));
     else{

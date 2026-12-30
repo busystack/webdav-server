@@ -178,6 +178,8 @@ describe basicsearch. Each request selects a single scope at depth 0, 1 or
 infinity. Search and order by displayname, getcontentlength, getcontenttype,
 getlastmodified or getetag. String comparison is case sensitive. The optional
 like operator supports percent and underscore with backslash escaping. The
+is-defined operator also checks namespace-qualified dead properties and
+live property availability using the same inventory as PROPFIND. The
 server rejects unsupported operators, typed literals and caseless requests
 with 422. It does not inspect file contents. A 207 with 507 on the arbiter
 indicates partial results. At most 500 matching entries are returned.
@@ -197,6 +199,20 @@ It exercises setup, passkey enrollment and returning sign-in, account creation
 and disabling, Basic and Digest credential issuance and independent revocation,
 and resource creation, retrieval and deletion. It rejects both a human login
 password and a browser session as DAV authentication. The local phase runs with no provider configured.
+
+### Two-process storage qualification
+
+The browser script runs qualification/storage/replicas.py against the same
+packaged image in two containers, one PostgreSQL database and one writable
+objects volume. It verifies both Docker mount identities. It sends Basic
+credentials directly to each process over trusted loopback TLS with a single
+public Host. Only the primary offers Digest. It checks concurrent If-Match
+and quota races, stops a worker after blob persistence while PostgreSQL
+blocks revision or segment insertion, starts a new worker, and checks visible
+bytes, lock ownership, cleanup, offsets and resumed publication. It advances
+only the disposable staging deadline and lease timestamp to avoid waiting
+a day. This topology does not qualify independent host-local disks,
+automatic failover or a load-balanced Digest deployment.
 
 ## Principal discovery and property expansion
 

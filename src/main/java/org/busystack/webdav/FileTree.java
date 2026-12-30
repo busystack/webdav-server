@@ -447,8 +447,10 @@ class FileTree {
       var from=lookup(root,source);
       var node=from.node();
       if(node==null)throw new DavException(404,null);
-      if(!node.folder()&&r.getHeader("Destination").endsWith("/"))throw new DavException(409,null);
       var target=lookup(root,dest);
+      // A slash can identify an existing collection being replaced by a file.
+      if(!node.folder() && r.getHeader("Destination").endsWith("/") && target.node()==null)
+        throw new DavException(409,null);
       var tokens=evaluate(root,source,r,node,true);
       if(target.node()!=null&&"F".equals(overwrite))throw new DavException(412,null);
       requireTokens(target.parent(),tokens);
@@ -541,7 +543,8 @@ class FileTree {
       db.update("DELETE FROM public.file_locks WHERE expires_at<=now()");
       if(body.length==0){
         if(node==null||tokens.size()!=1)throw new DavException(412,null);
-        var lock=locks(node).stream().filter(l->tokens.contains(l.uri())&&l.root().equals(node.id()))
+        // RFC 4918 §9.10.2 accepts any URI within the lock's scope.
+        var lock=locks(node).stream().filter(l->tokens.contains(l.uri()))
             .findFirst().orElseThrow(()->new DavException(412,null));
         if(db.update("UPDATE public.file_locks SET expires_at=now()+interval '10 minutes' WHERE token=? AND holder=?",
             lock.token(),access.user(owner))!=1)throw new DavException(403,null);
