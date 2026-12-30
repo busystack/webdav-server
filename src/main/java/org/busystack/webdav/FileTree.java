@@ -23,9 +23,9 @@ import org.springframework.transaction.support.TransactionTemplate;
 @Service
 class FileTree {
   record Node(UUID id,UUID parent,String name,boolean folder,long revision,UUID version,
-              UUID blob,long length,String type,Instant modified) {
+              UUID blob,long length,String type,Instant modified,byte[] dead) {
     String etag(){return version==null?null:"\""+version+"\"";}
-    String token(){return "urn:uuid:"+id+":"+revision;}
+    String token(){return "urn:busystack:files:"+id+":"+revision;}
   }
   record Target(Node parent,Node node,String name){}
   record Ticket(UUID object, UUID parent,UUID node,UUID version){}
@@ -80,7 +80,7 @@ class FileTree {
     return new Node(rs.getObject("id",UUID.class),rs.getObject("parent_id",UUID.class),
         rs.getString("name"),rs.getBoolean("folder"),rs.getLong("revision"),
         rs.getObject("current_version",UUID.class),rs.getObject("object_id",UUID.class),
-        rs.getLong("bytes"),rs.getString("media_type"),created==null?null:created.toInstant());
+        rs.getLong("bytes"),rs.getString("media_type"),created==null?null:created.toInstant(),rs.getBytes("dead"));
   }
 
   void requireCurrent(UUID owner) {
@@ -245,8 +245,11 @@ class FileTree {
   private void change(Node parent,String name,UUID node,UUID version) {
     var revision=db.queryForObject("UPDATE public.file_nodes SET revision=revision+1 WHERE id=? RETURNING revision",
         Long.class,parent.id());
-    db.update("INSERT INTO public.file_changes(parent_id,revision,name,node_id,version_id) VALUES (?,?,?,?,?)",
-        parent.id(),revision,name,node,version);
+    db.update("""
+        INSERT INTO public.file_changes(parent_id,revision,name,node_id,version_id,dead,folder_revision)
+        VALUES (?,?,?,?,?,(SELECT dead FROM public.file_nodes WHERE id=?),
+            (SELECT revision FROM public.file_nodes WHERE id=? AND folder))
+        """,parent.id(),revision,name,node,version,node,node,node);
   }
 
   void abandon(UUID key) {
@@ -281,6 +284,22 @@ class FileTree {
       if(item==null)throw new DavException(404,null);
       evaluate(root,path,r,item,false);
       return read.apply(item);
+    });
+  }
+
+  byte[] patch(UUID owner,List<String> path,HttpServletRequest r,PropertyUpdate updates){
+    return tx.execute(status->{
+      var root=root(owner);var target=lookup(root,path);
+      var node=target.node();
+      if(node==null)throw new DavException(404,null);
+      requireTokens(node,evaluate(root,path,r,node,true));
+      if(updates.accepted()){
+        var values=updates.apply(PropertyUpdate.decode(node.dead()));
+        var encoded=PropertyUpdate.encode(values);
+        db.update("UPDATE public.file_nodes SET dead=? WHERE id=?",encoded,node.id());
+        if(target.parent()!=null)change(target.parent(),target.name(),node.id(),node.version());
+      }
+      return updates.response(href(path,node.folder()));
     });
   }
 
@@ -395,6 +414,7 @@ class FileTree {
   private void copy(UUID owner,Node source,Target target,boolean descend,List<String> path){
     if(path.size()>128||href(path,source.folder()).length()>8192)throw new DavException(414,null);
     var id=create(owner,target,source.folder());
+    db.update("UPDATE public.file_nodes SET dead=? WHERE id=?",source.dead(),id);
     UUID version=null;
     if(!source.folder()){
       if(db.update("UPDATE public.file_quota SET used=used+? WHERE owner_id=? AND ?<=quota-used-reserved",
@@ -492,4 +512,59 @@ class FileTree {
         throw new DavException(403,null);
     });
   }
+  private static final String PAGE="urn:busystack:files-page:";
+
+  private SyncWindow window(UUID owner,Node folder,String token){
+    if(token.isEmpty())return new SyncWindow(0,folder.revision(),true,"");
+    try{
+      if(token.startsWith(PAGE)){
+        var id=UUID.fromString(token.substring(PAGE.length()));
+        if(!token.equals(PAGE+id))throw new IllegalArgumentException();
+        var pages=db.query("""
+            SELECT * FROM public.file_pages WHERE id=? AND owner_id=? AND folder_id=? AND expires_at>now()
+            """,(rs,n)->new SyncWindow(rs.getLong("from_revision"),rs.getLong("through_revision"),
+                rs.getBoolean("initial"),rs.getString("last_name")),id,owner,folder.id());
+        if(pages.size()!=1||pages.getFirst().through()>folder.revision())throw new IllegalArgumentException();
+        return pages.getFirst();
+      }
+      String prefix="urn:busystack:files:"+folder.id()+":";
+      if(!token.startsWith(prefix))throw new IllegalArgumentException();
+      long revision=Long.parseLong(token.substring(prefix.length()));
+      if(!token.equals(prefix+revision))throw new IllegalArgumentException();
+      return new SyncWindow(revision,folder.revision(),false,"");
+    }catch(IllegalArgumentException invalid){throw new DavException(403,d("valid-sync-token"));}
+  }
+
+  String sync(UUID owner,Node folder,String token,int limit,java.util.function.BiConsumer<String,Node> emit){
+    var page=window(owner,folder,token);
+    var names=db.queryForList("""
+        SELECT name FROM (
+          SELECT DISTINCT ON (name) name,node_id FROM public.file_changes
+          WHERE parent_id=? AND revision>? AND revision<=? AND name>?
+          ORDER BY name,revision DESC
+        ) AS latest WHERE (NOT ? OR node_id IS NOT NULL) ORDER BY name LIMIT ?
+        """,String.class,folder.id(),page.after(),page.through(),page.lastKey(),page.initial(),limit+1);
+    for(var name:names.subList(0,Math.min(names.size(),limit))){
+      Node item=db.queryForObject("""
+          SELECT c.node_id AS id,c.parent_id,c.name,c.version_id IS NULL AS folder,
+            COALESCE(c.folder_revision,0) AS revision,c.version_id AS current_version,c.dead,
+            v.created_at,v.media_type,v.object_id,b.bytes
+          FROM public.file_changes c LEFT JOIN public.file_versions v ON v.id=c.version_id
+          LEFT JOIN public.file_objects b ON b.id=v.object_id
+          WHERE c.parent_id=? AND c.name=? AND c.revision<=? ORDER BY c.revision DESC LIMIT 1
+          """,(rs,n)->rs.getObject("id")==null?null:row(rs,n),folder.id(),name,page.through());
+      emit.accept(name,item);
+    }
+    db.update("DELETE FROM public.file_pages WHERE folder_id=? AND expires_at<=now()",folder.id());
+    if(names.size()<=limit)return "urn:busystack:files:"+folder.id()+":"+page.through();
+    var cursor=page.next(names.get(limit-1));
+    return PAGE+db.queryForObject("""
+        INSERT INTO public.file_pages(owner_id,folder_id,from_revision,through_revision,initial,last_name)
+        VALUES (?,?,?,?,?,?)
+        ON CONFLICT(owner_id,folder_id,from_revision,through_revision,initial,last_name)
+        DO UPDATE SET expires_at=EXCLUDED.expires_at RETURNING id
+        """,UUID.class,owner,folder.id(),cursor.after(),cursor.through(),cursor.initial(),cursor.lastKey());
+  }
+
+  static boolean partial(String token){return token.startsWith(PAGE);}
 }

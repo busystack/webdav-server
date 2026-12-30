@@ -254,4 +254,41 @@ class FileTreeIT {
     assertThat(api("DELETE",changed,"").statusCode()).isEqualTo(204);
     assertThat(jdbc.queryForObject("SELECT reserved FROM public.file_quota WHERE owner_id=?",Long.class,alice)).isZero();
   }
+  private String sync(String token)throws Exception{
+    String request="<sync-collection xmlns='DAV:' xmlns:p='urn:test'><sync-token>"+token+"</sync-token>"
+        +"<sync-level>1</sync-level><limit><nresults>1</nresults></limit>"
+        +"<prop><getetag/><p:note/></prop></sync-collection>";
+    var response=sendAs("REPORT","/changes/",request,aliceAuth,"Depth","0");
+    assertThat(response.statusCode()).isEqualTo(207);
+    return response.body();
+  }
+
+  private String token(String body) {
+    var xml=org.busystack.dav.protocol.DavXml.parse(body.getBytes(StandardCharsets.UTF_8));
+    return org.busystack.dav.protocol.DavXml.required(xml,"DAV:","sync-token").getTextContent();
+  }
+
+  @Test
+  void deadPropertyAtomicityAndSyncRetryAfterMove()throws Exception{
+    String folder="/changes/",file=folder+"b";
+    assertThat(sendAs("MKCOL",folder,"",aliceAuth).statusCode()).isEqualTo(201);
+    assertThat(sendAs("PUT",folder+"a","one",aliceAuth).statusCode()).isEqualTo(201);
+    assertThat(sendAs("PUT",file,"two",aliceAuth).statusCode()).isEqualTo(201);
+    String update="<propertyupdate xmlns='DAV:' xmlns:p='urn:test' xml:lang='es'>"
+        +"<set><prop><p:note attr='test'>uno<p:child/>dos</p:note></prop></set></propertyupdate>";
+    assertThat(sendAs("PROPPATCH",file,update,aliceAuth).body()).contains("200 OK");
+    var invalid=sendAs("PROPPATCH",file,update.replace("uno","wrong").replace("</prop>","<getetag/></prop>"),aliceAuth);
+    assertThat(invalid.statusCode()).isEqualTo(207);
+    assertThat(invalid.body()).contains("403 Forbidden","424 Failed Dependency");
+    var first=sync("");
+    assertThat(first).contains("/changes/a","507 Insufficient Storage");
+    assertThat(sendAs("MOVE",file,"",aliceAuth,"Destination","https://calendar.example/team/dav/changes/c")
+        .statusCode()).isEqualTo(201);
+    var second=sync(token(first));
+    assertThat(second).contains("/changes/b","uno","dos","child","xml:lang").doesNotContain("wrong","/changes/c");
+    assertThat(sync(token(first))).isEqualTo(second);
+    var deleted=sync(token(second));
+    assertThat(deleted).contains("404 Not Found","/changes/b");
+    assertThat(sync(token(deleted))).contains("/changes/c","uno");
+  }
 }

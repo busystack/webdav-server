@@ -17,7 +17,7 @@ import org.w3c.dom.Element;
 
 @Controller
 class FilesController {
-  private static final String METHODS="OPTIONS, GET, HEAD, PUT, DELETE, COPY, MOVE, MKCOL, PROPFIND, LOCK, UNLOCK";
+  private static final String METHODS="OPTIONS, GET, HEAD, PUT, DELETE, COPY, MOVE, MKCOL, PROPFIND, PROPPATCH, REPORT, LOCK, UNLOCK";
   private final FileTree tree;
   private final BlobStore blobs;
 
@@ -69,6 +69,42 @@ class FilesController {
           xml(response,result.created()?201:200,bytes(root.getOwnerDocument()));
         }
         case "UNLOCK" -> {tree.unlock(owner,path,request);response.setStatus(204);}
+        case "PROPPATCH" -> {
+          var body=parse(request.getInputStream().readNBytes(MAX_REQUEST+1));
+          var edits=PropertyUpdate.parseRequest(body,
+              key->DAV.equals(key.getNamespaceURI())&&!key.equals(d("displayname")));
+          xml(response,207,tree.patch(owner,path,request,edits));
+        }
+        case "REPORT" -> {
+          var report=parse(request.getInputStream().readNBytes(MAX_REQUEST+1));
+          if(!is(report,DAV,"sync-collection"))throw new DavException(403,d("supported-report"));
+          var depths=Collections.list(request.getHeaders("Depth"));
+          if(!depths.isEmpty()&&!depths.equals(List.of("0")))throw new DavException(400,null);
+          if(!"1".equals(scalarText(required(report,DAV,"sync-level"))))
+            throw new DavException(403,d("sync-traversal-supported"));
+          var token=scalarText(required(report,DAV,"sync-token"));
+          int limit=SyncWindow.limit(report,500);
+          var data=tree.inspect(owner,path,request,folder->{
+            if(!folder.folder())throw new DavException(403,d("supported-report"));
+            var root=add(document(),d("multistatus"));
+            var quota=tree.quota(owner);
+            String next=tree.sync(owner,folder,token,limit,(name,item)->{
+              var relative=new ArrayList<>(path);relative.add(name);
+              if(item==null){
+                var missing=add(root,d("response"));
+                text(missing,d("href"),tree.href(relative,false));
+                text(missing,d("status"),"HTTP/1.1 404 Not Found");
+              }else if(child(report,DAV,"prop")==null){
+                var found=add(root,d("response"));
+                text(found,d("href"),tree.href(relative,item.folder()));
+                text(found,d("status"),"HTTP/1.1 200 OK");
+              }else properties(root,item,relative,report,quota);
+            });
+            SyncWindow.finish(root,tree.href(path,true),next,FileTree.partial(next));
+            return bytes(root.getOwnerDocument());
+          });
+          xml(response,207,data);
+        }
         case "PROPFIND" -> {
           byte[] body=request.getInputStream().readNBytes(MAX_REQUEST+1);
           Element selection=body.length==0?null:parse(body);
@@ -147,12 +183,15 @@ class FilesController {
     boolean names=selection!=null&&child(selection,DAV,"propname")!=null;
     Set<QName> valid=new LinkedHashSet<>(List.of(d("resourcetype"),d("displayname"),
         d("supportedlock"),d("lockdiscovery"),d("quota-used-bytes"),d("quota-available-bytes")));
+    var dead=PropertyUpdate.decode(node.dead());
+    valid.addAll(dead.keySet());
+    if(node.folder())valid.addAll(List.of(d("sync-token"),d("supported-report-set")));
     if(!node.folder())valid.addAll(List.of(d("getcontentlength"),d("getcontenttype"),d("getlastmodified"),d("getetag")));
     Set<QName> wanted=new LinkedHashSet<>();
     if(prop!=null)for(var item:children(prop))wanted.add(name(item));
     else{
       wanted.addAll(valid);
-      if(!names)wanted.removeAll(Set.of(d("quota-used-bytes"),d("quota-available-bytes")));
+      if(!names)wanted.removeAll(Set.of(d("quota-used-bytes"),d("quota-available-bytes"),d("sync-token"),d("supported-report-set")));
       var include=selection==null?null:child(selection,DAV,"include");
       if(include!=null)for(var item:children(include))wanted.add(name(item));
     }
@@ -162,7 +201,11 @@ class FilesController {
       var status=add(response,d("propstat"));var values=add(status,d("prop"));
       for(var key:keys){
         if(!found||names){add(values,key);continue;}
+        if(dead.containsKey(key)){appendCopy(values,parse(dead.get(key)));continue;}
         switch(key.getLocalPart()){
+          case "sync-token" -> text(values,key,node.token());
+          case "supported-report-set" ->
+              add(add(add(add(values,key),d("supported-report")),d("report")),d("sync-collection"));
           case "displayname" -> text(values,key,path.isEmpty()?"Files":node.name());
           case "resourcetype" -> {var type=add(values,key);if(node.folder())add(type,d("collection"));}
           case "getetag" -> text(values,key,node.etag());
