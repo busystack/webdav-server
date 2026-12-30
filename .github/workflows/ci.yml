@@ -32,7 +32,11 @@ jobs:
       - name: Verify retained S3 contents into a separate Garage instance and database
         run: bash scripts/verify-storage.sh --verify-package
       - name: Qualify the packaged application with trusted HTTPS and a virtual authenticator
-        run: bash scripts/verify-browser.sh
+        run: bash scripts/verify-browser.sh direct
+      - name: Qualify the packaged service at the HTTPS origin root
+        run: bash scripts/verify-browser.sh root
+      - name: Qualify discovery and client access through nginx at the preserved HTTPS subpath
+        run: bash scripts/verify-browser.sh proxy
       - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4
         with:
           name: candidate-${{ github.sha }}

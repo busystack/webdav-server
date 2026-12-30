@@ -5,7 +5,8 @@ import { createHash, randomBytes } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 
 const base = process.env.BUSYSTACK_BROWSER_URL;
-assert.match(base, /^https:\/\/localhost:\d+\/team$/);
+assert.match(base, /^https:\/\/localhost:\d+(?:\/team)?$/);
+const prefix=new URL(base).pathname.replace(/\/$/, '');
 const password = randomBytes(24).toString('hex');
 const username = 'local-admin';
 const code = readFileSync('/fixture/code', 'utf8').trim();
@@ -19,7 +20,7 @@ page.on('response', response => {
   if (response.status() >= 400) console.log('Browser HTTP status', response.status(), 'during', stage);
 });
 const click = name => page.getByRole('button', {name, exact: true}).click();
-const arrives = path => page.waitForURL(url => url.pathname === '/team' + path);
+const arrives = path => page.waitForURL(url => url.pathname === prefix + path);
 const submit = async (name,path) => Promise.all([arrives(path),click(name)]);
 const session = async () => (await context.cookies()).find(cookie => cookie.name === 'JSESSIONID')?.value;
 async function login(enroll,user=username,pass=password) {
@@ -97,7 +98,7 @@ async function provider(link) {
   await page.locator('#password').fill(secret(link?'link-password':'upstream-password'));
   stage=link?'link callback':'provider callback';
   await Promise.all([page.waitForURL(url=>url.origin===new URL(base).origin &&
-    url.pathname==='/team/auth/continue'),page.locator('#kc-login').click()]);
+    url.pathname===prefix+'/auth/continue'),page.locator('#kc-login').click()]);
   stage=link?'link passkey verification':'provider passkey enrollment';
   await passkey(!link);
   assert.equal((await page.goto(base+'/admin')).status(),403);
@@ -237,7 +238,7 @@ try {
   }
 } catch (error) {
   const location=new URL(page.url());
-  const route=['/team/login','/team/auth/continue','/team/security','/team/'].includes(location.pathname)
+  const route=['/login','/auth/continue','/security','/'].map(p=>prefix+p).includes(location.pathname)
     ? location.pathname : location.hostname==='idp.identity.test'?'provider':'other';
   console.error('Failed during',stage,route,error.name,error.operator || '',Number.isInteger(error.actual) ? error.actual : '');
   process.exitCode=1;
@@ -246,6 +247,10 @@ try {
 }
 
 async function resourceLifecycle(basic,digest) {
+  const directory=dav(digest,true,'PROPFIND','/',
+    '<propfind xmlns="DAV:"><prop><current-user-principal/></prop></propfind>');
+  assert.equal(directory.status,207);
+  assert.ok(directory.body.includes(base+'/api/v1/principals/'));
   const content='Sample content for the packaged service';
   assert.equal(dav(basic,false,'MKCOL','/test/').status,201);
   assert.equal(dav(basic,false,'PUT','/test/item',content).status,201);

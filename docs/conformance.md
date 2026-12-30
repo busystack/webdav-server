@@ -9,7 +9,15 @@ the README. `FileTreeIT` runs an HTTPS server at /team with
 PostgreSQL 18.6 and local application credentials. GarageIT inherits these tests using the pinned S3 fixture.
 The separate package tests load the built image. The browser fixture uses
 a trusted test CA, Chromium, virtual WebAuthn and a single TLS connector.
-It starts without a provider, then adds the pinned Keycloak realm.
+For each fresh Compose project the browser runner starts without a provider,
+then adds the pinned Keycloak realm. CI runs it at the HTTPS origin root,
+directly at /team and through nginx at /team. The proxy verifies the upstream
+TLS chain and name, preserves the request URI and sets a fixed Host header.
+The root and proxy jobs require exact issuer, authorization and token URLs.
+File clients configure the application DAV root explicitly.
+All three check absolute current-user-principal hrefs and run the browser,
+device credential, local PKCE and real-provider scenarios independently.
+The replica and litmus fixtures run on the direct /team deployment.
 
 ## Shared requirements
 
@@ -57,13 +65,16 @@ scripts/verify-storage.sh --verify-package for two isolated Garage instances.
 Both require a stopped source application during backup. They check retained
 and current data, grants, properties and credential invalidation.
 
-[Run 52747799895](https://github.com/busystack/webdav-server/actions/runs/52747799895)
+[Run 52752891090](https://github.com/busystack/webdav-server/actions/runs/52752891090)
 measured one application process, one PostgreSQL instance and local Docker
 storage, with a 256 MiB heap and a 2,147,483,703 byte sparse source. The
-filesystem took 14.466 s for PUT and 4.731 s for the range and full GET.
-Garage took 15.231 s and 5.550 s respectively. Both downloads matched the
+filesystem took 14.906 s for PUT and 5.491 s for the range and full GET.
+Garage took 16.284 s and 5.865 s respectively. Both downloads matched the
 source SHA-256. These single-run measurements include client overhead.
-The independent litmus stage in that run failed at client authentication.
+The independent litmus stage passed 106 ordinary cases with no skips,
+including 16 basic, 13 copymove, 33 props, 40 locks and 4 http cases.
+The same run passed 13 filesystem and 14 Garage integration tests and
+two-process recovery on a shared filesystem volume.
 
 qualification/storage/replicas.py exercises shared storage, writer and quota
 races, durable locks and interrupted publication over HTTPS. Further evidence

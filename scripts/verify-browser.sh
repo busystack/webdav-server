@@ -14,13 +14,25 @@ set +a
 test "$(docker inspect --format '{{.Id}}' "$BUSYSTACK_APPLICATION_IMAGE")" = "$(cat image.id)"
 export COMPOSE_PROJECT_NAME="webdavbrowser${GITHUB_RUN_ID:?}${GITHUB_RUN_ATTEMPT:?}"
 export COMPOSE_FILE=compose.yaml:tls.yaml
-export BUSYSTACK_HTTP_PORT=18442
-export BUSYSTACK_PUBLIC_BASE_URL="https://localhost:$BUSYSTACK_HTTP_PORT/team"
+public_port=18442
+export BUSYSTACK_HTTP_PORT=$public_port
+mode=${1:-direct}
+prefix=/team
+edge=
+case "$mode" in
+  root) prefix= ;;
+  proxy) export BUSYSTACK_HTTP_PORT=$(( public_port + 100 )) ;;
+  direct) ;;
+  *) echo "Expected direct, root or proxy" >&2; exit 2 ;;
+esac
+export BUSYSTACK_PUBLIC_BASE_URL="https://localhost:$public_port$prefix"
+readiness="https://localhost:$BUSYSTACK_HTTP_PORT$prefix/actuator/health/readiness"
 export BUSYSTACK_ISSUER="$BUSYSTACK_PUBLIC_BASE_URL"
 export BUSYSTACK_DATABASE_PASSWORD_FILE="$dir/service" BUSYSTACK_POSTGRES_ADMIN_PASSWORD_FILE="$dir/admin"
 export FIXTURE_PASSWORD
 FIXTURE_PASSWORD=$(openssl rand -hex 24)
 cleanup() {
+  if test -n "$edge"; then docker rm -f "$edge"; fi
   if test -e server-password; then docker compose down -v --remove-orphans; fi
   rm -rf -- "$dir"
 }
@@ -63,28 +75,61 @@ tls_start() {
   docker compose logs --no-log-prefix application |
     grep -Eo '([[:alnum:]_]+\.)+[[:alnum:]_]+(Exception|Error)' | sort -u | head -n 20 || true
   curl --cacert fixture/ca.pem --silent --show-error --max-time 5 -o /dev/null \
-    --write-out 'Trusted readiness status %{http_code}\n' "$BUSYSTACK_PUBLIC_BASE_URL/actuator/health/readiness" || true
+    --write-out 'Trusted readiness status %{http_code}\n' "$readiness" || true
   return 1
 }
 tls_start
 curl --cacert fixture/ca.pem --silent --show-error --fail --max-time 4 --retry 50 \
-  --retry-all-errors --retry-delay 2 "$BUSYSTACK_PUBLIC_BASE_URL/actuator/health/readiness" |
+  --retry-all-errors --retry-delay 2 "$readiness" |
   python3 -c 'import json,sys; assert json.load(sys.stdin)["status"]=="UP"'
+if [[ $mode == proxy ]]; then
+  mkdir edge
+  cp server.crt edge/edge.crt
+  cp server.key edge/edge.key
+  cp fixture/ca.pem edge/ca.pem
+  sed -e "s/@@PORT@@/$public_port/g" -e "s/@@BACKEND@@/$BUSYSTACK_HTTP_PORT/g" \
+    "$source_root/qualification/browser/nginx.conf.template" > edge/nginx.conf
+  edge=$(docker run --detach --network host --read-only --tmpfs /tmp:rw,nosuid,nodev,noexec \
+    --user "$(id -u):$(id -g)" --cap-drop=ALL --security-opt no-new-privileges:true \
+    -v "$dir/edge:/tls:ro" --entrypoint nginx \
+    nginx:1.30.6-alpine@sha256:47928bf67eb62a1863cb08d9ecb52d3e704304ba614eaee17884204677702951 \
+    -c /tls/nginx.conf -g 'daemon off;')
+fi
+if [[ $mode != direct ]]; then
+  origin="https://localhost:$public_port"
+  probe=(curl --cacert fixture/ca.pem --silent --show-error --max-time 5 --retry 8 --retry-connrefused)
+  "${probe[@]}" --fail "$origin/.well-known/oauth-authorization-server$prefix" |
+    python3 -c 'import json,sys
+metadata=json.load(sys.stdin)
+base=sys.argv[1]
+assert metadata["issuer"]==base
+assert metadata["authorization_endpoint"]==base+"/oauth2/authorize"
+assert metadata["token_endpoint"]==base+"/oauth2/token"
+assert "S256" in metadata["code_challenge_methods_supported"]' "$BUSYSTACK_PUBLIC_BASE_URL"
+  if [[ $mode == proxy ]]; then
+    test "$("${probe[@]}" -o /dev/null -w '%{http_code}' "$origin/team/actuator/health/readiness")" = 404
+    test "$("${probe[@]}" -o /dev/null -w '%{http_code} %{redirect_url}' "$origin/team")" = "308 $origin/team/"
+  fi
+  # WebDAV has no service well-known URI.
+  echo "Passed $mode deployment metadata and discovery"
+fi
 docker run --network host --rm -v "$dir/fixture:/fixture:ro" -v "$dir/handoff:/handoff" \
   -e BUSYSTACK_BROWSER_CA_FILE=/fixture/ca.pem -e NODE_EXTRA_CA_CERTS=/fixture/ca.pem \
   -e BUSYSTACK_BROWSER_URL="$BUSYSTACK_PUBLIC_BASE_URL" "$browser"
 
-# The host reads only the ephemeral Basic pair through a pipe, never an argument or a log.
 replica_status=0
+litmus_status=0
+if [[ $mode == direct ]]; then
+# The host reads only the ephemeral Basic pair through a pipe, never an argument or a log.
 docker run --rm -v "$dir/handoff:/handoff:ro" --entrypoint cat "$browser" /handoff/replicas |
   python3 "$source_root/qualification/storage/replicas.py" || replica_status=$?
 
 litmus="local/webdav-litmus:${GITHUB_RUN_ID:?}"
 docker build -t "$litmus" "$source_root/qualification/litmus"
-litmus_status=0
 docker run --network host --rm -v "$dir/fixture/ca.pem:/fixture/ca.pem:ro" \
   -v "$dir/handoff/device:/fixture/device:ro" \
   -e BUSYSTACK_BROWSER_URL="$BUSYSTACK_PUBLIC_BASE_URL" "$litmus" || litmus_status=$?
+fi
 # Run only after the no-provider installation has completed the entire local flow.
 docker compose stop application
 docker build -t busystack-keycloak-browser:26.8.4 "$source_root/qualification/keycloak"
@@ -115,7 +160,7 @@ scenario(){
 start_service(){
   tls_start --no-deps
   curl --cacert fixture/ca.pem --silent --show-error --fail --max-time 4 --retry 50 \
-    --retry-all-errors --retry-delay 2 "$BUSYSTACK_PUBLIC_BASE_URL/actuator/health/readiness" |
+    --retry-all-errors --retry-delay 2 "$readiness" |
     python3 -c 'import json,sys; assert json.load(sys.stdin)["status"]=="UP"'
 }
 start_service
