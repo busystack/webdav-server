@@ -732,7 +732,7 @@ class FileTree {
       }
       String sql="""
           WITH RECURSIVE scope(id,parts,level) AS (
-            SELECT id,ARRAY[]::text[],0 FROM public.file_nodes
+            SELECT id,ARRAY[]::text[] COLLATE "C",0 FROM public.file_nodes
               WHERE owner_id=? AND id=? AND deleted_at IS NULL
             UNION ALL SELECT n.id,array_append(s.parts,n.name),s.level+1
               FROM public.file_nodes n JOIN scope s ON n.parent_id=s.id
