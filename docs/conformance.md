@@ -22,6 +22,7 @@ It starts without a provider, then adds the pinned Keycloak realm.
 | [RFC 3253 §3.8](https://www.rfc-editor.org/rfc/rfc3253#section-3.8), RFC 3744 §9 | ExpandProperty and PrincipalDirectory restrict expansion to local authorized hrefs. Principal search requires Depth 0. | expandsOnlyAuthorizedHrefsAndRestrictsPrincipalSearch |
 | [RFC 6578 §§2–3](https://www.rfc-editor.org/rfc/rfc6578) | SyncWindow and FileTree fix the through revision across retries. 207 includes a 507 response when another page is needed. Revoked readers cannot resume. | deadPropertyAtomicityAndSyncRetryAfterMove, sharedFolderBoundsSearchWritesLockOwnershipAndPagedTokens |
 | RFC 4918 §20.1, [RFC 7616 §§3,5](https://www.rfc-editor.org/rfc/rfc7616), [RFC 7617 §2](https://www.rfc-editor.org/rfc/rfc7617#section-2) | The current Digest profile uses RFC 7616, which obsoletes RFC 2617. DavDigest requires explicit enablement on HTTPS with separate SHA-256 credentials. Basic uses its own application secret. No MD5. Nonce state is process-local. | qualification/browser/passkeys.mjs, common DavDigestIT and SpringDigestIT |
+| [RFC 6749 §4.1](https://www.rfc-editor.org/rfc/rfc6749#section-4.1), [RFC 7636 §4](https://www.rfc-editor.org/rfc/rfc7636#section-4), [RFC 9700 §4.14](https://www.rfc-editor.org/rfc/rfc9700#section-4.14) | OAuthConfiguration, OAuthManagementController and RefreshFamilyStore handle consent, code exchange, replacement of both tokens and grant revocation. Independently issued Basic and Digest access remains available. | authorizeNativeClient in qualification/browser/passkeys.mjs |
 | Local and optional upstream sign-in | AccountHome and common identity services require local MFA, preserve the linked UUID, revoke previous credentials and check federation freshness. Browser cookies alone cannot authorize DAV. | scripts/verify-browser.sh and qualification/browser/passkeys.mjs |
 
 ## File service
@@ -36,6 +37,12 @@ It starts without a provider, then adds the pinned Keycloak realm.
 | [RFC 9457](https://www.rfc-editor.org/rfc/rfc9457) and bundled OpenAPI | RetentionController and Uploads implement versioned product APIs. Restoring a previous file creates another revision. Trash is absent from the DAV tree. | historyRestoreAndTrashPurgeKeepCopiesAlive, durableOffsetsConcurrentPatchAndSeparateConditionalPublication |
 
 ## Qualification boundary
+
+purgeAndCleanupProtectAnOpenStreamThroughLeaseRenewal pauses a 32 MiB
+download while an independent client request deletes and purges the resource.
+It compares the received digest before checking eventual cleanup on each
+backend. GarageIT.cleanupRecoversAnUnrecordedMultipartIdWithoutTouchingAnotherUpload
+tests exact-key cleanup of an incomplete provider upload.
 
 The ordinary litmus suites in qualification/litmus exercise the packaged
 HTTPS endpoint separately. Basic, copymove, props and locks connect over

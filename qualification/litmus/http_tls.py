@@ -31,6 +31,17 @@ async def tunnel(reader, writer):
 
 
 async def main():
+    # Surface certificate failures without logging any HTTP traffic.
+    try:
+        _, probe = await asyncio.open_connection(
+            "127.0.0.1", destination.port, ssl=tls, server_hostname="localhost")
+        probe.close()
+    except ssl.SSLCertVerificationError as error:
+        print("ERROR: upstream certificate verification:", error.verify_message)
+        return 1
+    except OSError as error:
+        print("ERROR: upstream readiness:", type(error).__name__)
+        return 1
     async with await asyncio.start_server(tunnel, "127.0.0.1", 0) as listener:
         port = listener.sockets[0].getsockname()[1]
         username, password = Path("/fixture/device").read_text().splitlines()

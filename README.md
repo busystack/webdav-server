@@ -159,8 +159,13 @@ backend fixtures, restarts Garage and checks for retained keys and leaked
 multipart uploads. It disposes of the container and volumes on exit.
 
 The S3 client uses path-style requests and SDK credentials. It requires
-CreateMultipartUpload, UploadPart, CompleteMultipartUpload, AbortMultipartUpload,
-PutObject for zero bytes, GetObject with ranges and DeleteObject. Each upload
+CreateMultipartUpload, UploadPart, CompleteMultipartUpload, ListMultipartUploads,
+AbortMultipartUpload,
+PutObject for zero bytes, GetObject with ranges and DeleteObject. Cleanup
+enumerates incomplete uploads under the exact staging key, compares keys
+before aborting and retries failures from durable PostgreSQL work records.
+Keep the bucket private to this service. Configure a provider lifecycle
+rule for old multipart remnants where available. Each upload
 is read back to check its byte length and SHA-256 digest. The HTTP entity tag
 comes from the revision UUID. Run `bash scripts/verify-storage.sh --verify-package` after packaging
 to check recovery using two fresh Garage instances with independent data
@@ -210,6 +215,8 @@ account (default 64 GiB). Old revisions and trash are retained until explicit
 purge. Collections retain change metadata for synchronization. Pagination
 cursors last 24 hours. Purge detaches content and asynchronously reclaims blobs
 only after all revision references and active download leases have gone.
+Each worker renews its own download leases every five minutes. A lease from
+a crashed worker can delay collection for up to 24 hours.
 Keep additional capacity for staged segments and the assembled object.
 
 ## Search and synchronization
@@ -291,6 +298,48 @@ Shared synchronization tokens are specific to the account, root and access
 generation. Checkpoints expire after 30 days of inactivity. Continuation
 pages retain the underlying 24-hour bound. After a grant or membership
 change, discard rejected tokens and start a fresh listing.
+
+## HTTPS, application credentials and OAuth
+
+The default loopback listener is for a trusted HTTPS reverse proxy.
+For a TLS connection to Tomcat use the bundled tls.yaml overlay. Use a
+DNS hostname for BUSYSTACK_PUBLIC_BASE_URL. Set the following absolute
+paths in the operator's private environment and use
+`COMPOSE_FILE=compose.yaml:tls.yaml` for all deployment commands.
+
+| Setting | Value |
+| --- | --- |
+| BUSYSTACK_TLS_KEY_STORE | PKCS12 containing the private key and certificate chain for the public hostname |
+| BUSYSTACK_TLS_PASSWORD_FILE | Separate password file without a trailing newline |
+| BUSYSTACK_TLS_CA | PEM trust bundle for the readiness check |
+| BUSYSTACK_DAV_DIGEST_ENABLED | Set to true to offer SHA-256 Digest, disabled by default |
+
+Mount files read-only for UID 10001. Keep keys and secrets outside the
+bundle, with directory traversal limited to operators. The health check
+verifies the hostname and trust chain. Keep a private upstream connection
+and preserve the exact encoded path, prefix and query string through the
+proxy. Never rewrite a Digest request target. Use one Digest instance.
+The verifier is equivalent to a credential for its realm. Protect database
+access and backups accordingly. Basic credentials use the account name and
+a separate application password. Digest uses the generated per-device login
+and secret. Issue them after MFA and revoke them separately on the account
+page. A human login password cannot authenticate DAV.
+
+Register public clients at /admin/oauth-clients using a stable client ID,
+name and exact redirect URIs. Use authorization code with S256 PKCE,
+unpredictable state, scope `dav` and explicit consent at /oauth2/authorize.
+Exchange the code at /oauth2/token with client_id, redirect_uri, code and
+code_verifier. Use the opaque access token as Bearer on this service only.
+It lasts ten minutes and is bound to the configured public URL plus /dav.
+Serialize refresh requests, replacing the stored pair atomically. Each
+rotation invalidates the old access token. A spent refresh token invalidates
+the family. Sign in again after an ambiguous response or after thirty days.
+Use /oauth-grants to revoke access and /admin/audit to review the last 100
+security events after recent MFA. Neither scope nor registration grants
+administrative rights. For an issuer under /team map
+`/.well-known/oauth-authorization-server/team` at the HTTPS proxy to
+`/team/.well-known/oauth-authorization-server`. Use configured values
+for other prefixes. Do not derive the issuer from request headers.
 
 ## Optional upstream identity
 

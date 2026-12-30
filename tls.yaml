@@ -1,0 +1,36 @@
+services:
+  application:
+    environment:
+      SERVER_SSL_ENABLED: 'true'
+      SERVER_SSL_KEY_STORE: file:/tls/server.p12
+      SERVER_SSL_KEY_STORE_TYPE: PKCS12
+      BUSYSTACK_DAV_DIGEST_ENABLED: ${BUSYSTACK_DAV_DIGEST_ENABLED:-false}
+    secrets:
+      - source: tls_password
+        target: server.ssl.key-store-password
+    volumes:
+      - ${BUSYSTACK_TLS_KEY_STORE:?Set the PKCS12 path}:/tls/server.p12:ro
+      - ${BUSYSTACK_TLS_CA:?Set the PEM trust bundle path}:/tls/ca.pem:ro
+    healthcheck:
+      test:
+        - CMD
+        - bash
+        - -ec
+        - |
+          location="$${BUSYSTACK_PUBLIC_BASE_URL#*://}"
+          authority="$${location%%/*}"
+          host="$${authority%%:*}"
+          prefix=""
+          if [[ "$$location" == */* ]]; then prefix="/$${location#*/}"; fi
+          printf 'GET %s/actuator/health/readiness HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n' "$$prefix" "$$authority" |
+            openssl s_client -quiet -connect 127.0.0.1:8080 -servername "$$host" \
+              -verify_return_error -verify_hostname "$$host" -CAfile /tls/ca.pem 2>/dev/null |
+            { IFS= read -r status; [[ "$$status" == *" 200 "* ]]; }
+      interval: 10s
+      timeout: 5s
+      start_period: 60s
+      retries: 5
+
+secrets:
+  tls_password:
+    file: ${BUSYSTACK_TLS_PASSWORD_FILE:?Set the private PKCS12 password path}

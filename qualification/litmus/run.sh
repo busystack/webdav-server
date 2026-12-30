@@ -14,7 +14,9 @@ result=0
 # http suite through a loopback-only byte relay with authenticated upstream TLS.
 TESTS=http python3 /http_tls.py >> /tmp/results 2>&1 || result=$?
 # The ordinary suite output may include request data. Export test names, outcome and counts only.
-awk '/^-> running |^<- |^[[:space:]]*[0-9]+\./ {print substr($0,1,140)}' /tmp/results
+tr '\r' '\n' < /tmp/results > /tmp/normalized
+mv /tmp/normalized /tmp/results
+awk '/^ERROR:|^-> running |^<- |^[[:space:]]*[0-9]+\./ {print substr($0,1,140)}' /tmp/results
 if [[ $(grep -c '^<- summary for ' /tmp/results) != 5 ]] || ! grep -Eq 'expect100[. ]+pass' /tmp/results; then
   echo 'Missing ordinary suite or Expect/100 case' >&2
   exit 1

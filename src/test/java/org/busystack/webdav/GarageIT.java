@@ -16,6 +16,37 @@ import org.springframework.test.context.TestPropertySource;
 })
 class GarageIT extends FileTreeIT {
   @Autowired BlobStore store;
+  @Autowired FileTree tree;
+
+  @Test
+  void cleanupRecoversAnUnrecordedMultipartIdWithoutTouchingAnotherUpload() {
+    var key = UUID.randomUUID();
+    String path = "objects/" + key;
+    String neighbor = path + "-active";
+    try (var backend = software.amazon.awssdk.services.s3.S3Client.builder()
+        .endpointOverride(java.net.URI.create(System.getenv("GARAGE_ENDPOINT")))
+        .region(software.amazon.awssdk.regions.Region.of("garage"))
+        .forcePathStyle(true).build()) {
+      String active = backend.createMultipartUpload(b -> b.bucket("objects").key(neighbor)).uploadId();
+      try {
+        String interrupted = backend.createMultipartUpload(b -> b.bucket("objects").key(path)).uploadId();
+        assertThat(backend.listMultipartUploads(b -> b.bucket("objects").prefix(path)).uploads())
+            .anyMatch(upload -> interrupted.equals(upload.uploadId()));
+        jdbc.update("""
+            INSERT INTO public.file_objects(id,owner_id,bytes,state,deadline)
+            VALUES (?,?,0,'CLEANUP',now()-interval '2 days')
+            """,key,alice);
+        tree.cleanup();
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM public.file_objects WHERE id=?",Integer.class,key))
+            .isZero();
+        var remaining = backend.listMultipartUploads(b -> b.bucket("objects").prefix(path)).uploads();
+        assertThat(remaining).noneMatch(upload -> interrupted.equals(upload.uploadId()))
+            .anyMatch(upload -> active.equals(upload.uploadId()));
+      } finally {
+        backend.abortMultipartUpload(b -> b.bucket("objects").key(neighbor).uploadId(active));
+      }
+    }
+  }
 
   @Override @Test
   void streamConditionLockAndRetainedQuota() throws Exception {

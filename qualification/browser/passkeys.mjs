@@ -1,7 +1,7 @@
-import { chromium } from 'playwright';
+import { chromium, request } from 'playwright';
 import assert from 'node:assert/strict';
 import { readFileSync, writeFileSync } from 'node:fs';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 
 const base = process.env.BUSYSTACK_BROWSER_URL;
@@ -217,6 +217,7 @@ try {
   assert.equal(dav(basic).status,207);
   assert.equal(dav(digest,true).status,207);
   await resourceLifecycle(basic,digest);
+  await authorizeNativeClient(basic,digest);
   await revoke('Browser Basic');
   assert.equal(dav(basic).status,401);
   assert.equal(dav(digest,true).status,207);
@@ -254,4 +255,74 @@ async function resourceLifecycle(basic,digest) {
   assert.equal(dav(basic,false,'DELETE','/test/item').status,204);
   assert.equal(dav(digest,true,'GET','/test/item').status,404);
   assert.equal(dav(basic,false,'DELETE','/test/').status,204);
+}
+
+// Exercise only this fixture's own newly registered public client. Never log a
+// response body, callback URL, session, authorization code or issued credential.
+async function authorizeNativeClient(basic, digest) {
+  stage='audit view';
+  await page.goto(base+'/admin/audit');
+  await page.getByRole('heading',{name:'Security events'}).waitFor();
+  await page.getByRole('cell',{name:'ACCOUNT_DISABLED', exact:true}).waitFor();
+  stage='public client registration';
+  await page.goto(base+'/admin/oauth-clients');
+  const client_id='busy-test';
+  const redirect_uri=base+'/native-callback';
+  const form=page.locator('form[action$="/admin/oauth-clients"]');
+  await form.locator('[name=clientId]').fill(client_id);
+  await form.locator('[name=name]').fill('DAV acceptance');
+  await form.locator('[name=redirects]').fill(redirect_uri);
+  await click('Register application');
+  await page.getByText('Application registration saved.',{exact:true}).waitFor();
+  const state=randomBytes(32).toString('base64url');
+  const code_verifier=randomBytes(48).toString('base64url');
+  const code_challenge=createHash('sha256').update(code_verifier).digest('base64url');
+  const params=new URLSearchParams({response_type:'code',client_id,redirect_uri,scope:'dav',
+    state,code_challenge,code_challenge_method:'S256'});
+  stage='local OAuth consent';
+  // The native callback is intercepted by the test browser itself.
+  await page.route(redirect_uri+'?**',route=>route.fulfill({
+    status:200,contentType:'text/plain',body:'Client callback received'}));
+  await page.goto(base+'/oauth2/authorize?'+params);
+  await page.getByText('DAV resource access',{exact:true}).waitFor();
+  await submit('Authorize application','/native-callback');
+  const callback=new URL(page.url());
+  assert.ok(callback.origin+callback.pathname===redirect_uri);
+  assert.ok(callback.searchParams.get('state')===state);
+  const code=callback.searchParams.get('code');
+  assert.ok(code);
+  // Token requests have no browser cookie and no native client secret.
+  const client=await request.newContext();
+  const exchange=async grant=>{
+    const response=await client.post(base+'/oauth2/token',{form:{client_id,...grant}});
+    assert.equal(response.status(),200);
+    const token=await response.json();
+    assert.ok(token.access_token && token.refresh_token && token.token_type.toLowerCase()==='bearer');
+    return token;
+  };
+  const access=async token=>(await client.fetch(base+'/dav/',{method:'PROPFIND',
+    headers:{Depth:'0',Authorization:'Bearer '+token.access_token}})).status();
+  try {
+    stage='S256 code exchange';
+    const original=await exchange({grant_type:'authorization_code',redirect_uri,code,code_verifier});
+    assert.equal(await access(original),207);
+    assert.equal(dav(basic).status,207);
+    assert.equal(dav(digest,true).status,207);
+    stage='local token rotation';
+    const current=await exchange({grant_type:'refresh_token',refresh_token:original.refresh_token});
+    assert.ok(original.refresh_token!==current.refresh_token && original.access_token!==current.access_token);
+    assert.equal(await access(original),401);
+    assert.equal(await access(current),207);
+    stage='browser grant revocation';
+    await page.goto(base+'/oauth-grants');
+    const row=page.getByRole('row').filter({hasText:'DAV acceptance'});
+    await row.getByRole('link',{name:'Revoke access'}).click();
+    await submit('Revoke app access','/oauth-grants');
+    assert.equal(await access(current),401);
+    assert.equal(dav(basic).status,207);
+    assert.equal(dav(digest,true).status,207);
+    console.log('Passed administrator audit, S256 consent, Basic/Digest/Bearer coexistence, rotation and revocation');
+  } finally {
+    await client.dispose();
+  }
 }

@@ -60,6 +60,7 @@ class FileTreeIT {
   @LocalServerPort int port;
   @Autowired AccountService accounts;
   @Autowired JdbcTemplate jdbc;
+  @Autowired FileTree service;
   @Autowired org.springframework.transaction.PlatformTransactionManager transactions;
   UUID alice, bob;
   String aliceAuth, bobAuth, home;
@@ -525,5 +526,53 @@ class FileTreeIT {
       assertThat(sendAs("GET","/destination","",aliceAuth).body()).isEqualTo("replacement");
       assertThat(sendAs("DELETE","/destination","",aliceAuth).statusCode()).isEqualTo(204);
     }
+  }
+
+  @Test
+  void purgeAndCleanupProtectAnOpenStreamThroughLeaseRenewal() throws Exception {
+    var input = java.nio.file.Files.createTempFile(files,"response-",".bin");
+    long length=32L*1024*1024;
+    try (var file=new java.io.RandomAccessFile(input.toFile(),"rw")) {
+      file.setLength(length);
+      file.seek(length-1);
+      file.write(71);
+    }
+    var put=http.send(request("/response",aliceAuth).PUT(HttpRequest.BodyPublishers.ofFile(input)).build(),
+        HttpResponse.BodyHandlers.discarding());
+    assertThat(put.statusCode()).isEqualTo(201);
+    var object=jdbc.queryForObject("SELECT object_id FROM public.file_versions WHERE owner_id=?",UUID.class,alice);
+    var response=http.send(request("/response",aliceAuth).GET().build(),HttpResponse.BodyHandlers.ofInputStream());
+    assertThat(response.statusCode()).isEqualTo(200);
+    try (var body=response.body()) {
+      // Pause consumption while another request purges the visible name and every revision.
+      assertThat(jdbc.update("UPDATE public.file_downloads SET expires_at=now()+interval '2 minutes' WHERE object_id=?",
+          object)).isOne();
+      service.renewDownloads();
+      assertThat(jdbc.queryForObject("SELECT expires_at>now()+interval '23 hours' FROM public.file_downloads WHERE object_id=?",
+          Boolean.class,object)).isTrue();
+      assertThat(sendAs("DELETE","/response","",aliceAuth).statusCode()).isEqualTo(204);
+      var trash=retention("GET","/trash");
+      var id=tools.jackson.databind.json.JsonMapper.builder().build().readTree(trash.body())
+          .path("items").get(0).path("id").asString();
+      assertThat(retention("DELETE","/trash/"+id).statusCode()).isEqualTo(204);
+      service.cleanup();
+      assertThat(jdbc.queryForObject("SELECT state FROM public.file_objects WHERE id=?",String.class,object))
+          .isEqualTo("CLEANUP");
+      var digest=java.security.MessageDigest.getInstance("SHA-256");
+      try(var stream=new java.security.DigestInputStream(body,digest)){
+        assertThat(stream.transferTo(java.io.OutputStream.nullOutputStream())).isEqualTo(length);
+      }
+      var expected=java.security.MessageDigest.getInstance("SHA-256");
+      try(var stream=new java.security.DigestInputStream(java.nio.file.Files.newInputStream(input),expected)){
+        stream.transferTo(java.io.OutputStream.nullOutputStream());
+      }
+      assertThat(digest.digest()).isEqualTo(expected.digest());
+    } finally {
+      java.nio.file.Files.delete(input);
+    }
+    for (int i=0;i<50 && jdbc.queryForObject("SELECT count(*) FROM public.file_downloads WHERE object_id=?",
+        Integer.class,object)>0;i++) Thread.sleep(100);
+    service.cleanup();
+    assertThat(jdbc.queryForObject("SELECT count(*) FROM public.file_objects WHERE id=?",Integer.class,object)).isZero();
   }
 }

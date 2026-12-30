@@ -315,17 +315,32 @@ class FileTree {
   }
 
   record Download(Node node,UUID lease){}
+  private final Set<UUID> liveDownloads = java.util.concurrent.ConcurrentHashMap.newKeySet();
+
+  // Refresh only this process's open responses. A crashed worker cannot renew
+  // its leases, and another worker never extends them accidentally.
+  @Scheduled(fixedDelay=300000)
+  void renewDownloads() {
+    var leases = List.copyOf(liveDownloads);
+    if (!leases.isEmpty()) db.batchUpdate("""
+        UPDATE public.file_downloads SET expires_at=clock_timestamp()+interval '24 hours'
+        WHERE id=? AND expires_at>clock_timestamp()
+        """, leases, 100, (stmt, lease) -> stmt.setObject(1,lease));
+  }
 
   Download download(UUID owner,List<String> path,HttpServletRequest request){
-    return inspect(owner,path,request,node->{
+    var active = inspect(owner,path,request,node->{
       if(node.folder())throw new DavException(405,null);
       UUID lease=db.queryForObject("INSERT INTO public.file_downloads(object_id) VALUES (?) RETURNING id",
           UUID.class,node.blob());
       return new Download(node,lease);
     });
+    liveDownloads.add(active.lease());
+    return active;
   }
 
   void finished(Download download){
+    liveDownloads.remove(download.lease());
     db.update("DELETE FROM public.file_downloads WHERE id=?",download.lease());
   }
 

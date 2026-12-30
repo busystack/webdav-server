@@ -90,7 +90,21 @@ final class S3Blobs implements BlobStore, AutoCloseable {
   }
 
   @Override public void remove(UUID key){
-    client.deleteObject(r->r.bucket(bucket).key("objects/"+key));
+    String path = "objects/" + key;
+    // A process can exit after CreateMultipartUpload but before recording the
+    // returned ID. The committed staging row still owns this immutable key.
+    // Never abort another staging operation, even if a provider ignores prefix.
+    for (var page : client.listMultipartUploadsPaginator(r -> r.bucket(bucket).prefix(path))) {
+      for (var pending : page.uploads()) {
+        if (!path.equals(pending.key())) continue;
+        try {
+          client.abortMultipartUpload(r -> r.bucket(bucket).key(path).uploadId(pending.uploadId()));
+        } catch (S3Exception error) {
+          if (error.statusCode() != 404) throw error;
+        }
+      }
+    }
+    client.deleteObject(r -> r.bucket(bucket).key(path));
   }
 
   @Override public void close(){client.close();}
