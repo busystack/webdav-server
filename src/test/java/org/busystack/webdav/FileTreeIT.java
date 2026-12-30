@@ -487,7 +487,10 @@ class FileTreeIT {
         "<where><is-defined><prop><resourcetype/></prop></is-defined></where>")
         .replace("<p:empty/>","<getcontentlength/>");
     var sorted=sendAs("SEARCH","/",ordered,aliceAuth).body();
-    assertThat(sorted).containsSubsequence("/set/</","/set/two","/set/one","/set/three");
+    // C collation sorts underscore (U+005F) after A (U+0041). The secondary key is descending.
+    assertThat(sorted).containsSubsequence("/set/</","/set/one","/set/two","/set/three");
+    var ascending=sendAs("SEARCH","/",ordered.replace("<descending/>","<ascending/>"),aliceAuth);
+    assertThat(ascending.body()).containsSubsequence("/set/</","/set/two","/set/one","/set/three");
     assertThat(sendAs("SEARCH","/",query.replace(scope,scope+scope),aliceAuth).body())
         .contains("search-multiple-scope-supported");
     assertThat(sendAs("SEARCH","/",query.replace("set/","missing/"),aliceAuth).body())

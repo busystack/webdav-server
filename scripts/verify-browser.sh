@@ -5,7 +5,7 @@ source_root=$PWD
 browser="local/webdav-browser:${GITHUB_RUN_ID:?}"
 docker build -t "$browser" qualification/browser
 dir=$(mktemp -d)
-cp -R target/distribution/. "$dir"
+python3 scripts/candidate.py --extract "$dir"
 cd "$dir"
 sha256sum -c SHA256SUMS
 set -a

@@ -18,10 +18,53 @@ Maven server ID `busystack-release` with authenticated read access to
 the GitHub Packages registry of busystack/dav-server-common. Keep Maven
 credentials in private settings outside the checkout.
 
+## Candidate verification and updates
+
+The source version is the direct Maven project version. Packaging requires
+Python 3.11+, a clean checkout and an empty target/candidate directory.
+The packager refuses to overwrite an existing archive. It checks the common
+library SHA-256, executable coordinates, SBOM, image ID, non-root user,
+source revision and distribution inventory. It writes one Linux AMD64
+archive, a machine-readable receipt and checksums to target/candidate.
+The packaged restart, restore and browser gates consume that archive.
+Only a successful job uploads a candidate.
+
+Verify the Actions ZIP digest from the run, then inspect the receipt and
+SOURCE. To repeat acceptance, check out that exact commit, place the ZIP
+contents in target/candidate, verify the inventory there, set unique numeric
+GITHUB_RUN_ID and GITHUB_RUN_ATTEMPT values, and run
+`bash scripts/verify-package.sh` followed by `bash scripts/verify-browser.sh`.
+Use disposable isolated volumes. The scripts remove their own fixtures.
+
+Before an update, stop all writers, back up the private deployment and
+rehearse a restore. Keep the old bundle and configuration. Load and verify
+the new bundle into a separate directory. Preserve the Compose project
+name, database, volumes, service URL and secret paths. Start with
+`docker compose up -d --wait` and verify a known resource. A failed
+migration requires investigation. Recover from the backup into an
+isolated project if rollback requires the old schema.
+
+A staged receipt is for development. For production, first obtain owner
+approval for integration and publish the exact common release. Clear the
+stage variable, build the integrated source from an empty authenticated
+cache and compare the embedded common checksum to the published JAR.
+Repeat all acceptance and retain the source ID, workflow run, ZIP digest,
+image ID, executable, SBOM and archive hashes. An unstaged receipt alone
+cannot prove registry origin. Requalify any changed source or artifact.
+Promote the verified archive intact only after release approval. Publish
+the version tag at the tested commit and the exact included image. Stop
+on an existing conflicting tag or asset. Record the registry manifest
+digest separately from the local image ID. Never retag latest or move a
+published version.
+
 ## Candidate installation
 
 On Linux AMD64 with Docker and Compose v2.24.4 or newer, extract the verified
-distribution, run `sha256sum -c SHA256SUMS` and `docker load -i image.tar.gz`.
+Actions ZIP and verify the outer SHA-256 using the independent CI record.
+Run `sha256sum -c SHA256SUMS`, then extract the single Linux tarball into
+an empty directory. In that directory repeat `sha256sum -c SHA256SUMS`,
+run `docker load -i image.tar.gz` and compare the loaded image ID with
+`image.id`. Keep the outer candidate.json receipt for update and audit.
 Copy image.env to .env. Configure BUSYSTACK_PUBLIC_BASE_URL and BUSYSTACK_ISSUER
 with the same HTTPS URL without a trailing slash. Keep any URL prefix intact
 at your TLS reverse proxy. Set BUSYSTACK_DATABASE_PASSWORD_FILE and
@@ -67,8 +110,7 @@ corresponding PostgreSQL backup and configuration before restarting.
 
 ## Offline backup and isolated restoration
 
-Keep this bundle with its checksums. After extracting an Actions ZIP, set
-`chmod 0755 scripts/init-db.sh`. Stop every application process and job,
+Keep this bundle with its checksums. The tarball preserves script permissions. Stop every application process and job,
 including other hosts. Leave the private database running. In the deployment
 directory run `bash scripts/backup.sh /private/backup` with a new path.
 Protect the archive, the matching .blobs archive, checksums, configuration and original secrets

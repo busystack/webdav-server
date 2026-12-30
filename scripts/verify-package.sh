@@ -2,7 +2,7 @@
 set -euo pipefail
 umask 077
 dir=$(mktemp -d)
-cp -R target/distribution/. "$dir"
+python3 scripts/candidate.py --extract "$dir"
 cd "$dir"
 sha256sum -c SHA256SUMS
 docker load -i image.tar.gz

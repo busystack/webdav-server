@@ -35,3 +35,4 @@ echo "BUSYSTACK_APPLICATION_IMAGE=$image" > "$out/image.env"
 docker inspect --format '{{.Id}}' "$image" > "$out/image.id"
 echo "$revision" > "$out/SOURCE"
 (cd "$out" && sha256sum "$jar" image.* compose.yaml scripts/*.sh scripts/*.py docs/*.md README.md LICENSE NOTICE THIRD-PARTY-NOTICES SOURCE application.cdx.json openapi.json > SHA256SUMS)
+python3 scripts/candidate.py --pack
