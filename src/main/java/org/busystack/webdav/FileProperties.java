@@ -12,10 +12,20 @@ import org.busystack.dav.protocol.DavAcl;
 final class FileProperties {
   private FileProperties() {}
 
+  // RFC 3253 §3.1.3 describes method support, independent of current ACL grants.
+  static List<String> methods(boolean folder,boolean root,boolean mounted) {
+    var names=new java.util.ArrayList<>(List.of("OPTIONS","PROPFIND","PROPPATCH","REPORT","SEARCH",
+        "LOCK","UNLOCK"));
+    if (!folder) names.addAll(List.of("GET","HEAD","PUT"));
+    if (folder && !mounted) names.add("ACL");
+    if (!root) names.addAll(List.of("COPY","MOVE","DELETE"));
+    return names;
+  }
+
   static Set<QName> live(boolean folder) {
     var keys = new LinkedHashSet<>(List.of(d("resourcetype"), d("displayname"),
         d("supportedlock"), d("lockdiscovery"), d("quota-used-bytes"), d("quota-available-bytes"),
-        d("supported-query-grammar-set"), d("owner"), d("current-user-principal"),
+        d("supported-method-set"), d("supported-query-grammar-set"), d("owner"), d("current-user-principal"),
         d("principal-collection-set"), d("supported-report-set")));
     keys.addAll(DavAcl.PROPERTIES);
     if (folder) keys.add(d("sync-token"));

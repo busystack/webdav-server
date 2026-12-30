@@ -18,7 +18,6 @@ import org.w3c.dom.Element;
 
 @Controller
 class FilesController {
-  private static final String METHODS="OPTIONS, GET, HEAD, PUT, DELETE, COPY, MOVE, MKCOL, PROPFIND, PROPPATCH, REPORT, SEARCH, LOCK, UNLOCK, ACL";
   private final FileAccess access;
   private final FileTree tree;
   private final BlobStore blobs;
@@ -110,14 +109,22 @@ class FilesController {
 
   @RequestMapping({"/dav/**","/api/v1/shares/{folder}/**"})
   void handle(HttpServletRequest request,HttpServletResponse response,Authentication auth)throws IOException {
+    UUID owner;
+    List<String> path;
     try{
-      var owner=access.open(UUID.fromString(auth.getName()));
-      var path=tree.path(request.getRequestURI());
+      owner=access.open(UUID.fromString(auth.getName()));
+      path=tree.path(request.getRequestURI());
+    }catch(DavException invalid){
+      response.setStatus(invalid.status());
+      return;
+    }
+    try{
       switch(request.getMethod()){
         case "OPTIONS" -> {
-          response.setHeader("Allow",METHODS);
+          var supported=tree.methods(owner,path);
+          response.setHeader("Allow",String.join(", ",supported));
           response.setHeader("DAV","1, 2, extended-mkcol, sync-collection");
-          response.setHeader("DASL","<DAV:basicsearch>");
+          if(supported.contains("SEARCH"))response.setHeader("DASL","<DAV:basicsearch>");
         }
         case "SEARCH" -> {
           response.setHeader("Cache-Control","no-store");
@@ -262,7 +269,7 @@ class FilesController {
         xml(response,207,bytes(multi.getOwnerDocument()));
         return;
       }
-      if(failure.status()==405)response.setHeader("Allow",METHODS);
+      if(failure.status()==405)response.setHeader("Allow",String.join(", ",tree.methods(owner,path)));
       if(failure.condition()!=null){
         var error=DavErrors.append(document(),failure.condition(),failure.failingHref(),failure.requiredPrivilege());
         xml(response,failure.status(),bytes(error.getOwnerDocument()));
@@ -322,7 +329,7 @@ class FilesController {
     else{
       wanted.addAll(valid);
       if(!names)wanted.removeAll(DavAcl.PROPERTIES);
-      if(!names)wanted.removeAll(Set.of(d("owner"),d("current-user-principal"),d("principal-collection-set"),d("supported-query-grammar-set"),d("quota-used-bytes"),d("quota-available-bytes"),d("sync-token"),d("supported-report-set")));
+      if(!names)wanted.removeAll(Set.of(d("owner"),d("current-user-principal"),d("principal-collection-set"),d("supported-method-set"),d("supported-query-grammar-set"),d("quota-used-bytes"),d("quota-available-bytes"),d("sync-token"),d("supported-report-set")));
       var include=selection==null?null:child(selection,DAV,"include");
       if(include!=null)for(var item:children(include))wanted.add(name(item));
     }
@@ -335,6 +342,11 @@ class FilesController {
         if(DavAcl.PROPERTIES.contains(key)){access.properties(values,key,actor,node,tree::rootHref);continue;}
         if(dead.containsKey(key)){appendCopy(values,parse(dead.get(key)));continue;}
         switch(key.getLocalPart()){
+          case "supported-method-set" -> {
+            var methods=add(values,key);
+            for(var method:FileProperties.methods(node.folder(),path.isEmpty(),access.anchor()!=null))
+              add(methods,d("supported-method")).setAttribute("name",method);
+          }
           case "supported-query-grammar-set" ->
               add(add(add(add(values,key),d("supported-query-grammar")),d("grammar")),d("basicsearch"));
           case "sync-token" -> text(values,key,access.external(node.token()));

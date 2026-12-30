@@ -344,6 +344,14 @@ class FileTree {
     db.update("DELETE FROM public.file_downloads WHERE id=?",download.lease());
   }
 
+  List<String> methods(UUID owner,List<String> path) {
+    return tx.execute(status->{
+      Node current=lookup(root(owner),path).node();
+      if(current==null)return List.of("OPTIONS","PUT","MKCOL","LOCK");
+      return FileProperties.methods(current.folder(),path.isEmpty(),access.anchor()!=null);
+    });
+  }
+
   <T> T inspect(UUID owner,List<String> path,HttpServletRequest r,java.util.function.Function<Node,T> read) {
     return tx.execute(status->{
       var root=root(owner);var item=lookup(root,path).node();

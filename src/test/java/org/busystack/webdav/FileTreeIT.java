@@ -621,4 +621,65 @@ class FileTreeIT {
     assertThat(sendAs("UNLOCK",folder,"",aliceAuth,
         "Lock-Token",full.headers().firstValue("Lock-Token").orElseThrow()).statusCode()).isEqualTo(204);
   }
+
+  @Test
+  void searchArbitersDiscoverTheSameMethodsAndGrammarOverOptionsAndPropfind() throws Exception {
+    assertThat(sendAs("MKCOL","/arbiters/","",aliceAuth).statusCode()).isEqualTo(201);
+    assertThat(sendAs("PUT","/arbiters/item","x",aliceAuth).statusCode()).isEqualTo(201);
+    var propfind="<propfind xmlns='DAV:'><prop><supported-method-set/><supported-query-grammar-set/>"
+        +"</prop></propfind>";
+    for(String path:List.of("/","/arbiters/","/arbiters/item")){
+      var options=sendAs("OPTIONS",path,"",aliceAuth);
+      assertThat(options.statusCode()).isEqualTo(200);
+      assertThat(options.headers().firstValue("DASL")).contains("<DAV:basicsearch>");
+      var allowed=List.of(options.headers().firstValue("Allow").orElseThrow().split(", "));
+      assertThat(allowed).contains("SEARCH","PROPFIND","OPTIONS","REPORT");
+      if(path.endsWith("/"))assertThat(allowed).doesNotContain("GET","HEAD","PUT");
+      else assertThat(allowed).contains("GET","HEAD","PUT").doesNotContain("ACL");
+      var props=sendAs("PROPFIND",path,propfind,aliceAuth,"Depth","0");
+      assertThat(props.statusCode()).isEqualTo(207);
+      assertThat(props.body()).contains("basicsearch","supported-query-grammar").doesNotContain("404 Not Found");
+      var document=org.busystack.dav.protocol.DavXml.parse(props.body().getBytes(StandardCharsets.UTF_8));
+      var methods=document.getElementsByTagNameNS("DAV:","supported-method");
+      var names=new java.util.ArrayList<String>();
+      for (int i=0;i<methods.getLength();i++)
+        names.add(((org.w3c.dom.Element)methods.item(i)).getAttribute("name"));
+      assertThat(names).containsExactlyInAnyOrderElementsOf(allowed);
+      assertThat(sendAs("PROPFIND",path,"",aliceAuth,"Depth","0").body())
+          .doesNotContain("supported-query-grammar-set","supported-method-set");
+      var edit="<propertyupdate xmlns='DAV:'><remove><prop><supported-method-set/>"
+          +"<supported-query-grammar-set/></prop></remove></propertyupdate>";
+      assertThat(sendAs("PROPPATCH",path,edit,aliceAuth).body()).contains("cannot-modify-protected-property");
+    }
+    var missing=sendAs("OPTIONS","/arbiters/unmapped","",aliceAuth);
+    assertThat(missing.headers().firstValue("DASL")).isEmpty();
+    assertThat(missing.headers().firstValue("Allow").orElseThrow()).contains("MKCOL","PUT","LOCK");
+  }
+
+  @Test
+  void searchUsesThreeValuedPredicatesAndPreservesLiteralWhitespace() throws Exception {
+    String folder="/logic/";
+    assertThat(sendAs("MKCOL",folder,"",aliceAuth).statusCode()).isEqualTo(201);
+    assertThat(sendAs("PUT",folder+"one","1",aliceAuth).statusCode()).isEqualTo(201);
+    String label="<propertyupdate xmlns='DAV:'><set><prop><displayname> A </displayname>"
+        +"</prop></set></propertyupdate>";
+    assertThat(sendAs("PROPPATCH",folder+"one",label,aliceAuth).body()).contains("200 OK");
+    var template="<searchrequest xmlns='DAV:'><basicsearch><select><prop><displayname/><getetag/>"
+        +"</prop></select><from><scope><href/><depth>1</depth></scope></from><where>%s</where>"
+        +"</basicsearch></searchrequest>";
+    var compare="<eq><prop><getcontentlength/></prop><literal>1</literal></eq>";
+    var negated=sendAs("SEARCH",folder,template.formatted("<not>"+compare+"</not>"),aliceAuth);
+    assertThat(negated.statusCode()).isEqualTo(207);
+    assertThat(negated.body()).doesNotContain("/logic/");
+    var inclusive=sendAs("SEARCH",folder,template.formatted("<or><is-collection/>"+compare+"</or>"),aliceAuth);
+    assertThat(inclusive.body()).contains("/logic/</","/logic/one","404 Not Found");
+    var literal="<eq><prop><displayname/></prop><literal> A </literal></eq>";
+    assertThat(sendAs("SEARCH",folder,template.formatted(literal),aliceAuth).body()).contains("/logic/one");
+    assertThat(sendAs("SEARCH",folder,template.formatted(literal.replace(" A ","A")),aliceAuth).body())
+        .doesNotContain("/logic/one");
+    for(String invalid:List.of("<contains>abc</contains>",literal.replace("<eq>","<eq caseless='yes'>"),
+        compare.replace("literal","typed-literal"),compare.replace(">1</literal>",">-1</literal>"))){
+      assertThat(sendAs("SEARCH",folder,template.formatted(invalid),aliceAuth).statusCode()).isEqualTo(422);
+    }
+  }
 }

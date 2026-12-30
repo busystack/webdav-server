@@ -243,7 +243,8 @@ Keep additional capacity for staged segments and the assembled object.
 ## Search and synchronization
 
 Use SEARCH on the service root or another readable resource. OPTIONS returns
-the DASL header. DAV:supported-query-grammar-set and query-schema-discovery
+Allow and DASL. Explicitly request DAV:supported-method-set for the methods
+on that resource. DAV:supported-query-grammar-set and query-schema-discovery
 describe basicsearch. Each request selects a single scope at depth 0, 1 or
 infinity. Search and order by displayname, getcontentlength, getcontenttype,
 getlastmodified or getetag. String comparison is case sensitive. The optional

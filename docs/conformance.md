@@ -46,6 +46,23 @@ The replica and litmus fixtures run on the direct /team deployment.
 | [tus 1.0.0](https://tus.io/protocols/resumable-upload) | Uploads uses exclusive offset updates, immutable segments and explicit conditional publication. A competing offset fails. Destination changes preserve the completed upload for a bounded retry. | durableOffsetsConcurrentPatchAndSeparateConditionalPublication |
 | [RFC 9457](https://www.rfc-editor.org/rfc/rfc9457) and bundled OpenAPI | RetentionController and Uploads implement versioned product APIs. Restoring a previous file creates another revision. Trash is absent from the DAV tree. | historyRestoreAndTrashPurgeKeepCopiesAlive, durableOffsetsConcurrentPatchAndSeparateConditionalPublication |
 
+## SEARCH discovery and evaluation
+
+The following decisions apply to [RFC 5323](https://datatracker.ietf.org/doc/html/rfc5323)
+on the same FileTreeIT and GarageIT deployments. SEARCH uses the authenticated
+mount or personal resource tree for both the arbiter and scope.
+
+| Sections | Implementation and observable behavior | Test methods |
+| --- | --- | --- |
+| §§2.1–2.2, 4 | FilesController processes both XML media types, returns 415 for an unsupported format and rejects an unknown grammar with search-grammar-supported. BasicSearch returns the query schema for an authorized scope. | schemaScopedOrderingAndTruncationDoNotLeakOtherAccounts, searchAgreesWithPropfindOnDefinedPropertiesAndOrdersBoundComparisons |
+| §§2.3–2.4, 5.17 | FileTree sorts before limiting, returns a propstat per match and appends a 507 response for the arbiter when truncated. A request with no matches returns an empty multistatus. A missing or inaccessible scope gives search-scope-valid without revealing a different account. FilesController sets Cache-Control no-store. | schemaScopedOrderingAndTruncationDoNotLeakOtherAccounts, searchUsesThreeValuedPredicatesAndPreservesLiteralWhitespace |
+| §3 and [RFC 3253 §3.1.3](https://datatracker.ietf.org/doc/html/rfc3253#section-3.1.3) | FileProperties supplies method names to OPTIONS and supported-method-set. Both files and directories are arbiters. DASL names the same grammar as supported-query-grammar-set. Unmapped targets do not advertise SEARCH. Both properties are protected and explicitly selected. | searchArbitersDiscoverTheSameMethodsAndGrammarOverOptionsAndPropfind |
+| §§5.1–5.4 | BasicSearch accepts select prop or allprop and a single scope. Empty and relative hrefs use the arbiter. Depth 0, 1 and infinity are bounded by the resource tree. Multiple scopes give search-multiple-scope-supported. Version-controlled-resource expansion is unavailable. | schemaScopedOrderingAndTruncationDoNotLeakOtherAccounts, searchAgreesWithPropfindOnDefinedPropertiesAndOrdersBoundComparisons, sharedFolderBoundsSearchWritesLockOwnershipAndPagedTokens |
+| §§5.5, 5.7–5.10, Appendix A | A comparison with an undefined field is UNKNOWN. SQL AND, OR and NOT preserve that result. Only TRUE selects a row. BasicSearch binds literals, preserves whitespace and compares byte counts as integers. It parses getlastmodified as an offset date-time. | searchUsesThreeValuedPredicatesAndPreservesLiteralWhitespace, searchAgreesWithPropfindOnDefinedPropertiesAndOrdersBoundComparisons |
+| §§5.6, 5.13–5.15 | FileTree uses the supplied key order with ascending by default and nulls first in ascending order. is-collection, is-defined and the optional like operator are supported. The latter applies to strings with escaped pattern characters. Empty and missing dead values differ. | searchAgreesWithPropfindOnDefinedPropertiesAndOrdersBoundComparisons, schemaScopedOrderingAndTruncationDoNotLeakOtherAccounts |
+| §§5.11–5.12, 5.16, 5.18–5.19 | Typed literals, language tests, contains and caseless matching are optional and unavailable. Unsupported operators produce 422. The schema lists like as its optional operator. Only five fields are searchable and sortable. | searchUsesThreeValuedPredicatesAndPreservesLiteralWhitespace, schemaScopedOrderingAndTruncationDoNotLeakOtherAccounts |
+| §7 | FileAccess restricts the mount before scope evaluation. Names and result counts do not include another account or private siblings. | sharedFolderBoundsSearchWritesLockOwnershipAndPagedTokens |
+
 ## Qualification boundary
 
 purgeAndCleanupProtectAnOpenStreamThroughLeaseRenewal pauses a 32 MiB
