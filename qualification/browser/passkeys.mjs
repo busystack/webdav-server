@@ -79,17 +79,26 @@ function secret(name) {
 
 async function provider(link) {
   stage=link?'explicit link':'allowlisted upstream login';
-  if(link)await click('Continue to identity linking');
+  if(link) {
+    // Exercise the second subject without the previous user's provider session.
+    // Keep the application's recent passkey proof and its CSRF-protected browser session.
+    await context.clearCookies({domain:/^\.?idp\.identity\.test$/});
+    await click('Continue to identity linking');
+  }
   else {
     await page.goto(base+'/login');
     await page.locator('a[href*="/oauth2/authorization/upstream"]').click();
   }
+  stage+=' provider redirect';
   await page.locator('#kc-login').waitFor({timeout:30000});
   assert.equal(new URL(page.url()).hostname,'idp.identity.test');
+  stage=link?'link provider form':'provider form';
   await page.locator('#username').fill(link?'realm-link':'realm-browser');
   await page.locator('#password').fill(secret(link?'link-password':'upstream-password'));
+  stage=link?'link callback':'provider callback';
   await Promise.all([page.waitForURL(url=>url.origin===new URL(base).origin &&
     url.pathname==='/team/auth/continue'),page.locator('#kc-login').click()]);
+  stage=link?'link passkey verification':'provider passkey enrollment';
   await passkey(!link);
   assert.equal((await page.goto(base+'/admin')).status(),403);
   await page.goto(base+'/');
@@ -213,12 +222,17 @@ try {
   assert.equal(dav(digest,true).status,207);
   await revoke('Browser Digest');
   assert.equal(dav(digest,true).status,401);
+  const device=await issue(false);
+  writeFileSync('/handoff/device',device.join('\n')+'\n',{mode:0o600});
   await addLocalUser('link-me',secret('local-link'));
   await addLocalUser('outage-user',secret('local-outage'));
   console.log('Packaged standalone account and DAV workflows passed in Chromium',browser.version());
   }
 } catch (error) {
-  console.error('Failed during',stage,error.name,error.operator || '',Number.isInteger(error.actual) ? error.actual : '');
+  const location=new URL(page.url());
+  const route=['/team/login','/team/auth/continue','/team/security','/team/'].includes(location.pathname)
+    ? location.pathname : location.hostname==='idp.identity.test'?'provider':'other';
+  console.error('Failed during',stage,route,error.name,error.operator || '',Number.isInteger(error.actual) ? error.actual : '');
   process.exitCode=1;
 } finally {
   await browser.close();

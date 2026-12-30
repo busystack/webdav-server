@@ -364,13 +364,18 @@ class FileTree {
     });
   }
 
-  void createFolder(UUID owner,List<String> path,HttpServletRequest r) {
+  void createFolder(UUID owner,List<String> path,HttpServletRequest r,Map<javax.xml.namespace.QName,byte[]> properties) {
     tx.executeWithoutResult(status->{
       var root=root(owner);var target=lookup(root,path);
       var tokens=evaluate(root,path,r,target.node(),true);
       if(target.node()!=null)throw new DavException(405,d("resource-must-be-null"));
       requireTokens(target.parent(),tokens);
       var id=create(owner,target,true);
+      if(!properties.isEmpty()){
+        var label=properties.get(d("displayname"));
+        db.update("UPDATE public.file_nodes SET dead=?,label=? WHERE id=?",
+            PropertyUpdate.encode(properties),label==null?null:scalarText(parse(label)),id);
+      }
       change(target.parent(),target.name(),id,null);
     });
   }

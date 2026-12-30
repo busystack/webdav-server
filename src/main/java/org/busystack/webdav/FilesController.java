@@ -94,6 +94,7 @@ class FilesController {
       switch(request.getMethod()){
         case "OPTIONS" -> {
           response.setHeader("Allow",METHODS);
+          response.setHeader("DAV","1, 2, extended-mkcol, sync-collection");
           response.setHeader("DASL","<DAV:basicsearch>");
         }
         case "SEARCH" -> {
@@ -102,15 +103,13 @@ class FilesController {
         }
         case "MKCOL" -> {
           byte[] body=request.getInputStream().readNBytes(MAX_REQUEST+1);
-          if(body.length>0) {
-            var info=parse(body);
-            if(!is(info,DAV,"mkcol"))throw new DavException(415,null);
-            var props=required(required(info,DAV,"set"),DAV,"prop");
-            var type=required(props,DAV,"resourcetype");
-            if(children(props).size()!=1||children(type).size()!=1||child(type,DAV,"collection")==null)
-              throw new DavException(403,d("valid-resourcetype"));
+          var mkcol=ExtendedMkcol.read(body,request.getContentType(),Set.of(d("collection")),
+              key->DAV.equals(key.getNamespaceURI())&&!key.equals(d("displayname")));
+          if(mkcol.failure()!=null){
+            xml(response,403,bytes(mkcol.failure().getOwnerDocument()));
+            return;
           }
-          tree.createFolder(owner,path,request);
+          tree.createFolder(owner,path,request,mkcol.values());
           response.setStatus(201);
         }
         case "PUT" -> {

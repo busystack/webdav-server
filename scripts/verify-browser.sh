@@ -27,7 +27,7 @@ cleanup() {
 trap cleanup EXIT
 openssl rand -hex 32 > service
 openssl rand -hex 32 > admin
-mkdir fixture
+mkdir fixture handoff
 openssl rand -hex 24 > fixture/local-link
 openssl rand -hex 24 > fixture/local-outage
 openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj '/CN=Disposable qualification CA' \
@@ -60,10 +60,16 @@ docker compose up -d application
 curl --cacert fixture/ca.pem --silent --show-error --fail --max-time 4 --retry 50 \
   --retry-all-errors --retry-delay 2 "$BUSYSTACK_PUBLIC_BASE_URL/actuator/health/readiness" |
   python3 -c 'import json,sys; assert json.load(sys.stdin)["status"]=="UP"'
-docker run --network host --rm -v "$dir/fixture:/fixture:ro" \
+docker run --network host --rm -v "$dir/fixture:/fixture:ro" -v "$dir/handoff:/handoff" \
   -e BUSYSTACK_BROWSER_CA_FILE=/fixture/ca.pem -e NODE_EXTRA_CA_CERTS=/fixture/ca.pem \
   -e BUSYSTACK_BROWSER_URL="$BUSYSTACK_PUBLIC_BASE_URL" "$browser"
 
+litmus="local/webdav-litmus:${GITHUB_RUN_ID:?}"
+docker build -t "$litmus" "$source_root/qualification/litmus"
+litmus_status=0
+docker run --network host --rm -v "$dir/fixture/ca.pem:/fixture/ca.pem:ro" \
+  -v "$dir/handoff/device:/fixture/device:ro" \
+  -e BUSYSTACK_BROWSER_URL="$BUSYSTACK_PUBLIC_BASE_URL" "$litmus" || litmus_status=$?
 # Run only after the no-provider installation has completed the entire local flow.
 docker compose stop application
 docker build -t busystack-keycloak-browser:26.8.4 "$source_root/qualification/keycloak"
@@ -85,7 +91,6 @@ curl --silent --show-error --fail --noproxy '*' --cacert fixture/ca.pem \
   --resolve "idp.identity.test:$port:127.0.0.1" --retry 60 --retry-all-errors --retry-delay 2 --max-time 5 \
   "$issuer/.well-known/openid-configuration" |
   python3 -c 'import sys,json; assert json.load(sys.stdin)["issuer"]==sys.argv[1]' "$issuer"
-mkdir handoff
 scenario(){
   docker run --network host --rm --add-host idp.identity.test:127.0.0.1 \
     -v "$dir/fixture:/fixture:ro" -v "$dir/handoff:/handoff" \
@@ -113,3 +118,4 @@ scenario outage
 # Advance only the disposable login timestamp past the configured freshness window.
 sql "UPDATE public.external_identities SET last_verified_at=now()-interval '6 minutes'"
 scenario expired
+exit "$litmus_status"

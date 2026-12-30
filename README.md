@@ -11,7 +11,10 @@ For a local prepublication build, extract that verified Maven archive to an
 empty directory and export its absolute path as BUSYSTACK_DAV_STAGE. Use
 `MAVEN_OPTS="-Dmaven.repo.local=$(mktemp -d)" bash scripts/verify-storage.sh`, then run
 `bash scripts/package.sh` in a clean checkout. A release build requires
-published common coordinates with the staging variable unset.
+published common coordinates with the staging variable unset. Configure
+Maven server ID `busystack-release` with authenticated read access to
+the GitHub Packages registry of busystack/dav-server-common. Keep Maven
+credentials in private settings outside the checkout.
 
 ## Candidate installation
 

@@ -435,4 +435,23 @@ class FileTreeIT {
     assertThat(sendAs("DELETE","/shared/","",aliceAuth).statusCode()).isEqualTo(204);
     assertThat(shared("GET",mount+"a","").statusCode()).isEqualTo(404);
   }
+
+  @Test
+  void extendedCollectionCreationCommitsAllPropertiesOrNone() throws Exception {
+    String path="/ordered/";
+    String create="<mkcol xmlns='DAV:' xmlns:p='urn:example'><set><prop><resourcetype><collection/>"
+        +"</resourcetype>"
+        +"<displayname>First</displayname></prop></set><set><prop><displayname>Second</displayname>"
+        +"<p:note>Keep me</p:note></prop></set></mkcol>";
+    var rejected=sendAs("MKCOL",path,create.replace("<p:note>","<getetag/><p:note>"),
+        aliceAuth,"Content-Type","application/xml");
+    assertThat(rejected.statusCode()).isEqualTo(403);
+    assertThat(rejected.body()).contains("mkcol-response","424 Failed Dependency","cannot-modify-protected-property");
+    assertThat(sendAs("PROPFIND",path,"",aliceAuth,"Depth","0").statusCode()).isEqualTo(404);
+    assertThat(sendAs("MKCOL",path,create,aliceAuth,"Content-Type","application/xml").statusCode()).isEqualTo(201);
+    assertThat(sendAs("PROPFIND",path,"",aliceAuth,"Depth","0").body())
+        .contains("Second","Keep me").doesNotContain("First");
+    assertThat(sendAs("OPTIONS",path,"",aliceAuth).headers().firstValue("DAV").orElseThrow())
+        .contains("extended-mkcol");
+  }
 }
