@@ -532,9 +532,30 @@ class FileTree {
 
   String lockHref(Lock lock){return rootHref(lock.root());}
 
-  record LockResult(Lock value,boolean created,String rootHref){}
+  record LockResult(Lock value,boolean created,String rootHref,int lifetime){}
+
+  // RFC 4918 §§6.6 and 10.7. Negotiate finite leases, maximum ten minutes.
+  private static int lockLifetime(HttpServletRequest request) {
+    int selected=0;
+    for(String field:Collections.list(request.getHeaders("Timeout"))) {
+      for(String token:field.split(",",-1)) {
+        String value=token.trim();
+        if(value.equalsIgnoreCase("Infinite"))continue;
+        if(!value.matches("(?i)Second-[0-9]+"))throw new DavException(400,null);
+        long seconds=0;
+        for(int i=7;i<value.length();i++){
+          seconds=seconds*10+(value.charAt(i)-'0');
+          if(seconds>4294967295L)throw new DavException(400,null);
+        }
+        if(selected==0 && seconds>=1 && seconds<=600)selected=(int)seconds;
+      }
+    }
+    return selected>0 ? selected : 600;
+  }
 
   LockResult lock(UUID owner,List<String> path,HttpServletRequest r,byte[] body)throws IOException{
+    int lifetime=lockLifetime(r);
+    if(body.length>0&&Collections.list(r.getHeaders("Depth")).size()>1)throw new DavException(400,null);
     var ticket=body.length==0?null:tx.execute(status->{
       var target=lookup(root(owner),path);
       return target.node()==null?prepare(owner,path,r,0):null;
@@ -543,8 +564,8 @@ class FileTree {
       var empty=ticket==null?null:blobs.write(ticket.object(),InputStream.nullInputStream(),0);
       return tx.execute(status->{
         if(ticket!=null)publish(owner,path,r,ticket,empty);
-        var lock=applyLock(owner,path,r,body,ticket!=null);
-        return new LockResult(lock,ticket!=null,lockHref(lock));
+        var lock=applyLock(owner,path,r,body,ticket!=null,lifetime);
+        return new LockResult(lock,ticket!=null,lockHref(lock),lifetime);
       });
     }catch(IOException|RuntimeException failure){
       if(ticket!=null)tx.executeWithoutResult(status->abandon(ticket.object()));
@@ -552,7 +573,7 @@ class FileTree {
     }
   }
 
-  private Lock applyLock(UUID owner,List<String> path,HttpServletRequest r,byte[] body,boolean created){
+  private Lock applyLock(UUID owner,List<String> path,HttpServletRequest r,byte[] body,boolean created,int lifetime){
       var root=root(owner);var target=lookup(root,path);var node=target.node();
       var tokens=created?Set.<String>of():evaluate(root,path,r,node,true);
       db.update("DELETE FROM public.file_locks WHERE expires_at<=now()");
@@ -561,8 +582,8 @@ class FileTree {
         // RFC 4918 §9.10.2 accepts any URI within the lock's scope.
         var lock=locks(node).stream().filter(l->tokens.contains(l.uri()))
             .findFirst().orElseThrow(()->new DavException(412,null));
-        if(db.update("UPDATE public.file_locks SET expires_at=now()+interval '10 minutes' WHERE token=? AND holder=?",
-            lock.token(),access.user(owner))!=1)throw new DavException(403,null);
+        if(db.update("UPDATE public.file_locks SET expires_at=clock_timestamp()+make_interval(secs=>?) WHERE token=? AND holder=?",
+            lifetime,lock.token(),access.user(owner))!=1)throw new DavException(403,null);
         return locks(node).stream().filter(l->l.token().equals(lock.token())).findFirst().orElseThrow();
       }
       var info=parse(body);
@@ -576,18 +597,23 @@ class FileTree {
       if(depth!=null&&!depth.equals("0")&&!depth.equals("infinity"))throw new DavException(400,null);
       boolean recursive=!"0".equals(depth);
       if(node==null)throw new DavException(409,null);
-      if(locks(node).stream().anyMatch(existing->!existing.shared()||!shared))throw new DavException(423,d("no-conflicting-lock"));
-      if(recursive&&node.folder()&&Boolean.TRUE.equals(db.queryForObject("""
+      if(locks(node).stream().anyMatch(existing->!existing.shared()||!shared))
+        throw new DavException(423,d("no-conflicting-lock"),recursive&&node.folder()?href(path,true):null,null);
+      if(recursive&&node.folder()){
+        var conflicts=db.queryForList("""
           WITH RECURSIVE subtree(id) AS (
             SELECT id FROM public.file_nodes WHERE parent_id=? AND deleted_at IS NULL
             UNION ALL SELECT n.id FROM public.file_nodes n JOIN subtree s ON n.parent_id=s.id WHERE n.deleted_at IS NULL
-          ) SELECT EXISTS(SELECT 1 FROM public.file_locks l JOIN subtree s ON s.id=l.root_id
-            WHERE l.expires_at>now() AND (NOT l.shared OR NOT ?))
-          """,Boolean.class,node.id(),shared)))throw new DavException(423,d("no-conflicting-lock"));
+          ) SELECT l.root_id FROM public.file_locks l JOIN subtree s ON s.id=l.root_id
+            WHERE l.expires_at>clock_timestamp() AND (NOT l.shared OR NOT ?) ORDER BY l.root_id LIMIT 1
+          """,UUID.class,node.id(),shared);
+        if(!conflicts.isEmpty())
+          throw new DavException(423,d("no-conflicting-lock"),rootHref(conflicts.getFirst()),null);
+      }
       var token=db.queryForObject("""
           INSERT INTO public.file_locks(root_id,holder,owner_xml,shared,recursive,expires_at)
-          VALUES (?,?,?,?,?,now()+interval '10 minutes') RETURNING token
-          """,UUID.class,node.id(),access.user(owner),holder==null?null:propertyBytes(holder),shared,recursive);
+          VALUES (?,?,?,?,?,clock_timestamp()+make_interval(secs=>?)) RETURNING token
+          """,UUID.class,node.id(),access.user(owner),holder==null?null:propertyBytes(holder),shared,recursive,lifetime);
       return locks(node).stream().filter(l->l.token().equals(token)).findFirst().orElseThrow();
   }
 

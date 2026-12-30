@@ -33,7 +33,19 @@ Verify the Actions ZIP digest from the run, then inspect the receipt and
 SOURCE. To repeat acceptance, check out that exact commit, place the ZIP
 contents in target/candidate, verify the inventory there, set unique numeric
 GITHUB_RUN_ID and GITHUB_RUN_ATTEMPT values, and run
-`bash scripts/verify-package.sh` followed by `bash scripts/verify-browser.sh`.
+the following commands from that checkout.
+
+```bash
+bash scripts/verify-package.sh
+bash scripts/verify-storage.sh --verify-package
+bash scripts/verify-browser.sh direct
+bash scripts/verify-browser.sh root
+bash scripts/verify-browser.sh proxy
+```
+
+Each browser run uses a fresh deployment. The proxy mode starts a pinned
+nginx container with a trusted TLS upstream and the original request URI.
+The other two modes exercise the packaged TLS connector directly.
 Use disposable isolated volumes. The scripts remove their own fixtures.
 
 Before an update, stop all writers, back up the private deployment and
@@ -107,6 +119,15 @@ Explicit trash purge releases retained versions. Interrupted
 staging expires after one day. A filesystem backup requires stopping every
 writer and cleanup worker, then copying all objects together with the
 corresponding PostgreSQL backup and configuration before restarting.
+
+### Lock lifetime
+
+LOCK grants one through 600 seconds. The server uses the first acceptable
+finite alternative from the Timeout request header and otherwise grants
+600 seconds. Read the Timeout response header and DAV:timeout in the lock
+discovery response. Refresh before expiry with an empty LOCK and the
+existing token in the If header. A refresh preserves the original depth
+and lock root. A failed recursive lock does not lock a subset of the tree.
 
 ## Offline backup and isolated restoration
 

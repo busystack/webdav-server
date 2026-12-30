@@ -91,6 +91,17 @@ class FilesController {
     }
   }
 
+  private void matchDescendants(UUID owner,Element multi,FileTree.Node folder,List<String> parts,
+      FileTree.Quota quota,PrincipalDirectory.MemberMatch match) {
+    for (var item : tree.childrenOf(folder)) {
+      var path = new ArrayList<>(parts);
+      path.add(item.name());
+      match.member(multi,tree.href(path,item.folder()),
+          (parent,selection) -> properties(owner,parent,item,path,selection,quota));
+      if (item.folder()) matchDescendants(owner,multi,item,path,quota,match);
+    }
+  }
+
   // Explicit mapping prevents MVC's synthetic OPTIONS response from hiding DAV capabilities.
   @RequestMapping(value={"/dav/**","/api/v1/shares/{folder}/**"},method=org.springframework.web.bind.annotation.RequestMethod.OPTIONS)
   void options(HttpServletRequest request,HttpServletResponse response,Authentication auth)throws IOException {
@@ -148,7 +159,8 @@ class FilesController {
           var result=tree.lock(owner,path,request,body);
           var lock=result.value();
           var root=add(document(),d("prop"));
-          describeLock(add(root,d("lockdiscovery")),lock,result.rootHref());
+          describeLock(add(root,d("lockdiscovery")),lock,result.rootHref(),result.lifetime());
+          response.setHeader("Timeout","Second-"+result.lifetime());
           if(body.length>0)response.setHeader("Lock-Token","<"+lock.uri()+">");
           xml(response,result.created()?201:200,bytes(root.getOwnerDocument()));
         }
@@ -170,6 +182,15 @@ class FilesController {
           if(PrincipalDirectory.handles(report)||is(report,DAV,"expand-property")){
             var result=tree.inspect(owner,path,request,node->{
               var directory=tree.directory(owner);
+              if(is(report,DAV,"principal-match")) {
+                if (!node.folder()) throw new DavException(403,d("supported-report"));
+                var match=directory.memberMatch(report,depths);
+                var multi=add(document(),d("multistatus"));
+                // The file namespace contains no principal resources. Its owner and
+                // dead properties can, however, identify either an account or a group.
+                if (!match.self()) matchDescendants(owner,multi,node,path,tree.quota(owner),match);
+                return new PrincipalDirectory.Result(207,multi);
+              }
               if(!is(report,DAV,"expand-property"))
                 return directory.report(report,depths,false,null,access.principals(owner,node.id()),null);
               var expand=new ExpandProperty(report);
@@ -225,6 +246,22 @@ class FilesController {
         default -> throw new DavException(405,null);
       }
     }catch(DavException failure){
+      if ("LOCK".equals(request.getMethod()) && failure.status()==423 && failure.failingHref()!=null
+          && d("no-conflicting-lock").equals(failure.condition())) {
+        var multi=add(document(),d("multistatus"));
+        var conflict=add(multi,d("response"));
+        text(conflict,d("href"),failure.failingHref());
+        text(conflict,d("status"),"HTTP/1.1 423 Locked");
+        add(add(conflict,d("error")),failure.condition());
+        var target=tree.href(tree.path(request.getRequestURI()),true);
+        if (!target.equals(failure.failingHref())) {
+          var parent=add(multi,d("response"));
+          text(parent,d("href"),target);
+          text(parent,d("status"),"HTTP/1.1 424 Failed Dependency");
+        }
+        xml(response,207,bytes(multi.getOwnerDocument()));
+        return;
+      }
       if(failure.status()==405)response.setHeader("Allow",METHODS);
       if(failure.condition()!=null){
         var error=DavErrors.append(document(),failure.condition(),failure.failingHref(),failure.requiredPrivilege());
@@ -307,7 +344,7 @@ class FilesController {
           case "supported-report-set" -> {
             var reports=add(values,key);
             for(var report:PrincipalDirectory.REPORTS)
-              if(!report.equals(d("principal-match")))
+              if(node.folder()||!report.equals(d("principal-match")))
                 add(add(add(reports,d("supported-report")),d("report")),report);
             if(node.folder())add(add(add(reports,d("supported-report")),d("report")),d("sync-collection"));
           }
@@ -329,7 +366,8 @@ class FilesController {
           }
           case "lockdiscovery" -> {
             var discovery=add(values,key);
-            for(var lock:tree.locks(node))describeLock(discovery,lock,tree.lockHref(lock));
+            for(var lock:tree.locks(node))describeLock(discovery,lock,tree.lockHref(lock),
+                Math.max(0,lock.expires().getEpochSecond()-Instant.now().getEpochSecond()));
           }
           default -> throw new IllegalStateException();
         }
@@ -338,13 +376,13 @@ class FilesController {
     }
   }
 
-  private static void describeLock(Element discovery,FileTree.Lock lock,String href){
+  private static void describeLock(Element discovery,FileTree.Lock lock,String href,long seconds){
     var active=add(discovery,d("activelock"));
     add(add(active,d("locktype")),d("write"));
     add(add(active,d("lockscope")),d(lock.shared()?"shared":"exclusive"));
     text(active,d("depth"),lock.recursive()?"infinity":"0");
     if(lock.owner()!=null)appendCopy(active,parse(lock.owner()));
-    text(active,d("timeout"),"Second-"+Math.max(0,lock.expires().getEpochSecond()-Instant.now().getEpochSecond()));
+    text(active,d("timeout"),"Second-"+seconds);
     text(add(active,d("locktoken")),d("href"),lock.uri());
     text(add(active,d("lockroot")),d("href"),href);
   }

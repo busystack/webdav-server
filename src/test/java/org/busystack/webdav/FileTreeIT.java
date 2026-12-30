@@ -403,6 +403,18 @@ class FileTreeIT {
     assertThat(shared("GET","","").body()).contains(root.toString()).doesNotContain("private");
     assertThat(shared("GET",mount+"a","").body()).isEqualTo("original");
     assertThat(shared("PUT",mount+"a","change").statusCode()).isEqualTo(403);
+    var principalMatch="<principal-match xmlns='DAV:'><principal-property><owner/></principal-property>"
+        +"<prop><displayname/><getetag/></prop></principal-match>";
+    var byOwner=sendAs("REPORT","/shared/",principalMatch,aliceAuth,"Depth","0");
+    assertThat(byOwner.statusCode()).isEqualTo(207);
+    assertThat(byOwner.body()).contains("/shared/a","/shared/b","getetag").doesNotContain("private");
+    var byReader=shared("REPORT",mount,principalMatch);
+    assertThat(byReader.statusCode()).isEqualTo(207);
+    assertThat(byReader.body()).doesNotContain("private",mount+"a",mount+"b");
+    var byActor=principalMatch.replace("<owner/>","<current-user-principal/>");
+    assertThat(shared("REPORT",mount,byActor).body()).contains(mount+"a",mount+"b").doesNotContain("private");
+    assertThat(shared("REPORT",mount,byActor,"Depth","infinity").statusCode()).isEqualTo(400);
+    assertThat(shared("REPORT",mount+"a",byActor).body()).contains("supported-report");
     String query="<searchrequest xmlns='DAV:'><basicsearch><select><prop><displayname/></prop></select>"
         +"<from><scope><href>/team/api/v1/shares"+mount+"</href><depth>1</depth></scope></from>"
         +"</basicsearch></searchrequest>";
@@ -435,6 +447,7 @@ class FileTreeIT {
     assertThat(shared("REPORT",mount,next).statusCode()).isEqualTo(207);
     jdbc.update("DELETE FROM public.sharing_group_members WHERE group_id=?",group);
     assertThat(shared("REPORT",mount,next).statusCode()).isEqualTo(404);
+    assertThat(shared("REPORT",mount,byActor).statusCode()).isEqualTo(404);
     jdbc.update("INSERT INTO public.sharing_group_members(group_id,account_id) VALUES (?,?)",group,bob);
     assertThat(shared("REPORT",mount,next).body()).contains("valid-sync-token");
     assertThat(sendAs("DELETE","/shared/","",aliceAuth).statusCode()).isEqualTo(204);
@@ -574,5 +587,38 @@ class FileTreeIT {
         Integer.class,object)>0;i++) Thread.sleep(100);
     service.cleanup();
     assertThat(jdbc.queryForObject("SELECT count(*) FROM public.file_objects WHERE id=?",Integer.class,object)).isZero();
+  }
+
+  @Test
+  void recursiveLockFailureNamesTheBlockedMemberAndDoesNotLockSiblings() throws Exception {
+    var info="<lockinfo xmlns='DAV:'><lockscope><exclusive/></lockscope>"
+        +"<locktype><write/></locktype><owner>client</owner></lockinfo>";
+    String folder="/locks/", child=folder+"child";
+    assertThat(sendAs("MKCOL",folder,"",aliceAuth).statusCode()).isEqualTo(201);
+    assertThat(sendAs("PUT",child,"before",aliceAuth).statusCode()).isEqualTo(201);
+    assertThat(sendAs("LOCK",child,info,aliceAuth,"Timeout","Second-4294967296").statusCode()).isEqualTo(400);
+    var leaf=sendAs("LOCK",child,info,aliceAuth,"Timeout","Infinite, Second-120");
+    assertThat(leaf.statusCode()).isEqualTo(200);
+    String token=leaf.headers().firstValue("Lock-Token").orElseThrow();
+    assertThat(leaf.headers().firstValue("Timeout")).contains("Second-120");
+    assertThat(leaf.body()).contains("Second-120","client");
+    var conflict=sendAs("LOCK",folder,info,aliceAuth);
+    assertThat(conflict.statusCode()).isEqualTo(207);
+    assertThat(conflict.headers().firstValue("Lock-Token")).isEmpty();
+    assertThat(conflict.body()).contains("/locks/child","423 Locked","no-conflicting-lock","424 Failed Dependency");
+    assertThat(sendAs("PUT",folder+"sibling","free",aliceAuth).statusCode()).isEqualTo(201);
+    assertThat(sendAs("PUT",child,"blocked",aliceAuth).statusCode()).isEqualTo(423);
+    var refresh=sendAs("LOCK",child,"",aliceAuth,"If","("+token+")","Depth","1","Timeout","Second-420");
+    assertThat(refresh.statusCode()).isEqualTo(200);
+    assertThat(refresh.headers().firstValue("Lock-Token")).isEmpty();
+    assertThat(refresh.headers().firstValue("Timeout")).contains("Second-420");
+    assertThat(refresh.body()).contains("Second-420");
+    assertThat(sendAs("UNLOCK",child,"",aliceAuth,"Lock-Token",token).statusCode()).isEqualTo(204);
+    var full=sendAs("LOCK",folder,info,aliceAuth,"Timeout","Infinite");
+    assertThat(full.statusCode()).isEqualTo(200);
+    assertThat(full.headers().firstValue("Timeout")).contains("Second-600");
+    assertThat(sendAs("PUT",folder+"sibling","blocked",aliceAuth).statusCode()).isEqualTo(423);
+    assertThat(sendAs("UNLOCK",folder,"",aliceAuth,
+        "Lock-Token",full.headers().firstValue("Lock-Token").orElseThrow()).statusCode()).isEqualTo(204);
   }
 }
