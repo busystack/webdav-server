@@ -14,7 +14,13 @@ import org.springframework.web.bind.MissingServletRequestParameterException;
 @RequestMapping("/api/v1")
 class RetentionController {
   private final FileTree tree;
-  RetentionController(FileTree tree){this.tree=tree;}
+  private final FileAccess access;
+  RetentionController(FileTree tree,FileAccess access){this.tree=tree;this.access=access;}
+
+  @GetMapping("/shares")
+  java.util.List<FileAccess.Share> shares(Authentication auth){
+    return access.shares(UUID.fromString(auth.getName()));
+  }
 
   private int offset(int value){
     if(value<0||value>Integer.MAX_VALUE-100)throw new DavException(400,null);

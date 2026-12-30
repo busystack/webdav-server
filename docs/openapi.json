@@ -859,6 +859,61 @@
           }
         }
       }
+    },
+    "/api/v1/shares": {
+      "get": {
+        "operationId": "accessibleFolders",
+        "summary": "List active folder grants for this account",
+        "description": "Each href is a DAV mount. The server rechecks access on each request. The response is limited to 1000 mounts.",
+        "responses": {
+          "200": {
+            "description": "Visible folders",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "required": [
+                      "folder",
+                      "owner",
+                      "name",
+                      "writable",
+                      "href"
+                    ],
+                    "properties": {
+                      "folder": {
+                        "type": "string",
+                        "format": "uuid"
+                      },
+                      "owner": {
+                        "type": "string",
+                        "format": "uuid"
+                      },
+                      "name": {
+                        "type": "string"
+                      },
+                      "writable": {
+                        "type": "boolean"
+                      },
+                      "href": {
+                        "type": "string",
+                        "format": "uri"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid application credential"
+          },
+          "507": {
+            "description": "Too many visible shares"
+          }
+        }
+      }
     }
   }
 }

@@ -376,4 +376,63 @@ class FileTreeIT {
         .method("PROPFIND",HttpRequest.BodyPublishers.noBody()).build();
     assertThat(http.send(hidden,HttpResponse.BodyHandlers.ofString()).statusCode()).isEqualTo(404);
   }
+
+  private HttpResponse<String> shared(String method,String path,String body,String... headers)throws Exception{
+    var builder=HttpRequest.newBuilder(URI.create("https://127.0.0.1:"+port+"/team/api/v1/shares"+path))
+        .header("Authorization",bobAuth).method(method,HttpRequest.BodyPublishers.ofString(body));
+    if(headers.length>0)builder.headers(headers);
+    return http.send(builder.build(),HttpResponse.BodyHandlers.ofString());
+  }
+
+  @Test
+  void sharedFolderBoundsSearchWritesLockOwnershipAndPagedTokens()throws Exception{
+    assertThat(sendAs("MKCOL","/shared/","",aliceAuth).statusCode()).isEqualTo(201);
+    for(String file:List.of("/shared/a","/shared/b","/private"))
+      assertThat(sendAs("PUT",file,"original",aliceAuth).statusCode()).isEqualTo(201);
+    UUID root=jdbc.queryForObject("SELECT id FROM public.file_nodes WHERE owner_id=? AND name='shared'",UUID.class,alice);
+    String mount="/"+root+"/";
+    String grant="<acl xmlns='DAV:'><ace><principal><href>/team/api/v1/principals/"+bob
+        +"/</href></principal><grant><privilege><read/></privilege></grant></ace></acl>";
+    assertThat(shared("GET",mount+"a","").statusCode()).isEqualTo(404);
+    assertThat(sendAs("ACL","/shared/",grant,aliceAuth).statusCode()).isEqualTo(200);
+    assertThat(shared("GET","","").body()).contains(root.toString()).doesNotContain("private");
+    assertThat(shared("GET",mount+"a","").body()).isEqualTo("original");
+    assertThat(shared("PUT",mount+"a","change").statusCode()).isEqualTo(403);
+    String query="<searchrequest xmlns='DAV:'><basicsearch><select><prop><displayname/></prop></select>"
+        +"<from><scope><href>/team/api/v1/shares"+mount+"</href><depth>1</depth></scope></from>"
+        +"</basicsearch></searchrequest>";
+    var matches=shared("SEARCH",mount,query);
+    assertThat(matches.statusCode()).isEqualTo(207);
+    assertThat(matches.body()).contains(mount+"a").doesNotContain("private");
+    assertThat(shared("SEARCH",mount,query.replace("/team/api/v1/shares"+mount,"/team/dav/"))
+        .statusCode()).isBetween(400,499);
+    UUID group=UUID.randomUUID();
+    jdbc.update("INSERT INTO public.sharing_groups(id,name,created_by) VALUES (?,?,?)",group,"Team-"+group,alice);
+    jdbc.update("INSERT INTO public.sharing_group_members(group_id,account_id) VALUES (?,?)",group,bob);
+    var write=grant.replace(bob.toString(),group.toString()).replace("</grant>","<privilege><write/></privilege></grant>");
+    assertThat(sendAs("ACL","/shared/",write,aliceAuth).statusCode()).isEqualTo(200);
+    assertThat(shared("MOVE",mount+"a","","Destination","/team/dav/b").statusCode()).isEqualTo(403);
+    assertThat(shared("PUT",mount+"a","changed").statusCode()).isEqualTo(204);
+    assertThat(sendAs("GET","/shared/a","",aliceAuth).body()).isEqualTo("changed");
+    String lock="<lockinfo xmlns='DAV:'><lockscope><exclusive/></lockscope><locktype><write/></locktype></lockinfo>";
+    var held=shared("LOCK",mount+"a",lock);
+    assertThat(held.statusCode()).isEqualTo(200);
+    String key=held.headers().firstValue("Lock-Token").orElseThrow();
+    assertThat(sendAs("PUT","/shared/a","blocked",aliceAuth,"If","("+key+")").statusCode()).isEqualTo(423);
+    assertThat(shared("UNLOCK",mount+"a","","Lock-Token",key).statusCode()).isEqualTo(204);
+    var sync="<sync-collection xmlns='DAV:'><sync-token></sync-token><sync-level>1</sync-level>"
+        +"<limit><nresults>1</nresults></limit></sync-collection>";
+    var first=shared("REPORT",mount,sync);
+    assertThat(first.statusCode()).isEqualTo(207);
+    String cursor=token(first.body());
+    assertThat(cursor).startsWith("urn:busystack:shared-page:");
+    var next=sync.replace("</sync-token>",cursor+"</sync-token>");
+    assertThat(shared("REPORT",mount,next).statusCode()).isEqualTo(207);
+    jdbc.update("DELETE FROM public.sharing_group_members WHERE group_id=?",group);
+    assertThat(shared("REPORT",mount,next).statusCode()).isEqualTo(404);
+    jdbc.update("INSERT INTO public.sharing_group_members(group_id,account_id) VALUES (?,?)",group,bob);
+    assertThat(shared("REPORT",mount,next).body()).contains("valid-sync-token");
+    assertThat(sendAs("DELETE","/shared/","",aliceAuth).statusCode()).isEqualTo(204);
+    assertThat(shared("GET",mount+"a","").statusCode()).isEqualTo(404);
+  }
 }

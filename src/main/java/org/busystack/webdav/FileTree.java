@@ -32,7 +32,7 @@ class FileTree {
   record Ticket(UUID object, UUID parent,UUID node,UUID version){}
   record Publication(boolean created,String tag){}
   record Quota(long used,long reserved,long maximum){}
-  record Lock(UUID token,UUID root,boolean shared,boolean recursive,Instant expires,byte[] owner) {
+  record Lock(UUID token,UUID root,UUID holder,boolean shared,boolean recursive,Instant expires,byte[] owner) {
     String uri(){return "urn:uuid:"+token;}
   }
 
@@ -41,6 +41,7 @@ class FileTree {
       FROM public.file_nodes n LEFT JOIN public.file_versions v ON v.id=n.current_version
       LEFT JOIN public.file_objects b ON b.id=v.object_id WHERE n.deleted_at IS NULL AND
       """;
+  private final FileAccess access;
   private final JdbcTemplate db;
   private final TransactionTemplate tx;
   private final DeploymentProperties deployment;
@@ -49,17 +50,16 @@ class FileTree {
   private final long initialQuota;
   private final org.springframework.security.oauth2.server.resource.introspection.OpaqueTokenIntrospector introspector;
 
-  FileTree(JdbcTemplate db,TransactionTemplate tx,DeploymentProperties deployment,
+  FileTree(FileAccess access,JdbcTemplate db,TransactionTemplate tx,DeploymentProperties deployment,
       org.springframework.security.oauth2.server.resource.introspection.OpaqueTokenIntrospector introspector,
       AccountService accounts,BlobStore blobs,@Value("${busystack.quota-bytes:68719476736}") long quota){
-    this.db=db;this.tx=tx;this.deployment=deployment;this.accounts=accounts;this.blobs=blobs;
+    this.access=access;this.db=db;this.tx=tx;this.deployment=deployment;this.accounts=accounts;this.blobs=blobs;
     this.initialQuota=quota;
     this.introspector=introspector;
   }
 
   PrincipalDirectory directory(UUID owner) {
-    return new PrincipalDirectory(db,owner,deployment.publicBaseUrl()+"/api/v1/principals/",
-        Set.of(),id->Map.of());
+    return access.directory(owner);
   }
 
   String rawPath(String href) {
@@ -67,7 +67,8 @@ class FileTree {
   }
 
   Node reference(UUID owner,List<String> parts) {
-    var roots=db.query(SELECT+" n.owner_id=? AND n.parent_id IS NULL",this::row,owner);
+    var roots=access.anchor()==null?db.query(SELECT+" n.owner_id=? AND n.parent_id IS NULL",this::row,owner):
+        db.query(SELECT+" n.owner_id=? AND n.id=?",this::row,owner,access.anchor());
     if(roots.isEmpty())throw new DavException(404,null);
     var result=lookup(roots.getFirst(),parts).node();
     if(result==null)throw new DavException(404,null);
@@ -75,13 +76,13 @@ class FileTree {
   }
 
   String href(List<String> path,boolean folder) {
-    return deployment.davRoot()+String.join("/",path.stream().map(DavUris::encode).toList())+
+    return access.base()+String.join("/",path.stream().map(DavUris::encode).toList())+
         (folder&&!path.isEmpty()?"/":"");
   }
 
   List<String> path(String href) {
     String raw=DavUris.rawPath(href,deployment.publicBaseUrl());
-    String mount=URI.create(deployment.davRoot()).getRawPath();
+    String mount=URI.create(access.base()).getRawPath();
     if (raw.equals(mount)||raw.equals(mount.substring(0,mount.length()-1)))return List.of();
     if(!raw.startsWith(mount))throw new DavException(403,null);
     if(raw.length()>8192)throw new DavException(414,null);
@@ -104,12 +105,17 @@ class FileTree {
   void requireCurrent(UUID owner) {
     var auth=org.springframework.security.core.context.SecurityContextHolder.getContext().getAuthentication();
     if(!accounts.isClientAccessCurrent(owner) ||
-        !org.busystack.dav.security.CurrentClient.current(auth,owner,db,introspector))throw new DavException(403,null);
+        !org.busystack.dav.security.CurrentClient.current(auth,access.user(owner),db,introspector))throw new DavException(403,null);
   }
 
   private Node root(UUID user) {
     if(db.queryForList("SELECT id FROM public.accounts WHERE id=? AND enabled FOR UPDATE",UUID.class,user).isEmpty()
         || !accounts.isClientAccessCurrent(user))throw new DavException(403,null);
+    if(access.anchor()!=null){
+      access.check(user);
+      requireCurrent(user);
+      return db.queryForObject(SELECT+" n.owner_id=? AND n.id=?",this::row,user,access.anchor());
+    }
     db.update("INSERT INTO public.file_quota(owner_id,quota) VALUES (?,?) ON CONFLICT DO NOTHING",user,initialQuota);
     db.update("INSERT INTO public.file_nodes(owner_id,name,folder) VALUES (?,'',true) ON CONFLICT DO NOTHING",user);
     return db.queryForObject(SELECT+" n.owner_id=? AND n.parent_id IS NULL",this::row,user);
@@ -147,7 +153,7 @@ class FileTree {
         SELECT l.* FROM public.file_locks l JOIN ancestors a ON l.root_id=a.id
         WHERE l.expires_at>clock_timestamp() AND (l.recursive OR l.root_id=?)
         """,(rs,row)->new Lock(rs.getObject("token",UUID.class),rs.getObject("root_id",UUID.class),
-          rs.getBoolean("shared"),rs.getBoolean("recursive"),rs.getTimestamp("expires_at").toInstant(),
+          rs.getObject("holder",UUID.class),rs.getBoolean("shared"),rs.getBoolean("recursive"),rs.getTimestamp("expires_at").toInstant(),
           rs.getBytes("owner_xml")),node.id(),node.id());
   }
 
@@ -161,7 +167,7 @@ class FileTree {
         if(item==null)return DavIf.ResourceState.ABSENT;
         var states=new HashSet<String>();
         locks(item).forEach(lock->states.add(lock.uri()));
-        if(item.folder())states.add(item.token());
+        if(item.folder())states.add(access.external(item.token()));
         return new DavIf.ResourceState(item.etag(),states);
       }))throw new DavException(412,null);
       tokens=condition.submittedTokens();
@@ -170,9 +176,14 @@ class FileTree {
     return tokens;
   }
 
+  private UUID client() {
+    return UUID.fromString(org.springframework.security.core.context.SecurityContextHolder.getContext()
+        .getAuthentication().getName());
+  }
+
   private void requireTokens(Node node,Set<String> tokens) {
     var active=locks(node);
-    if(!active.isEmpty()&&active.stream().noneMatch(lock->tokens.contains(lock.uri())))
+    if(!active.isEmpty()&&active.stream().noneMatch(lock->tokens.contains(lock.uri())&&lock.holder().equals(client())))
       throw new DavException(423,d("lock-token-submitted"));
   }
 
@@ -285,6 +296,7 @@ class FileTree {
 
   @Scheduled(fixedDelay=60000)
   public void cleanup() {
+    db.update("DELETE FROM public.file_shared_tokens WHERE expires_at<=now()");
     db.update("DELETE FROM public.file_downloads WHERE expires_at<=now()");
     for(UUID key:db.queryForList("""
         SELECT id FROM public.file_objects o WHERE deadline<=now()
@@ -323,6 +335,15 @@ class FileTree {
       if(item==null)throw new DavException(404,null);
       evaluate(root,path,r,item,false);
       return read.apply(item);
+    });
+  }
+
+  void acl(UUID owner,List<String> path,HttpServletRequest request,org.w3c.dom.Element acl) {
+    tx.executeWithoutResult(status->{
+      var root=root(owner);var node=lookup(root,path).node();
+      if(node==null)throw new DavException(404,null);
+      requireTokens(node,evaluate(root,path,request,node,true));
+      access.replace(owner,node,acl);
     });
   }
 
@@ -394,6 +415,7 @@ class FileTree {
   private void remove(Target target,Set<String> tokens){
     var node=target.node();
     requireTreeTokens(target,tokens);
+    if(node.folder())access.unshareTree(node.id());
     db.update("UPDATE public.file_nodes SET deleted_at=clock_timestamp() WHERE id=?",node.id());
     releaseTreeLocks(node);
     change(target.parent(),target.name(),null,null);
@@ -474,16 +496,19 @@ class FileTree {
     change(target.parent(),target.name(),id,version);
   }
 
-  String lockHref(Lock lock){
+  String rootHref(UUID id){
     var parts=db.queryForList("""
         WITH RECURSIVE ancestors AS (
           SELECT id,parent_id,name,0 AS level FROM public.file_nodes WHERE id=?
           UNION ALL SELECT n.id,n.parent_id,n.name,a.level+1
             FROM public.file_nodes n JOIN ancestors a ON n.id=a.parent_id
-        ) SELECT name FROM ancestors WHERE parent_id IS NOT NULL ORDER BY level DESC
-        """,String.class,lock.root());
-    return href(parts,db.queryForObject("SELECT folder FROM public.file_nodes WHERE id=?",Boolean.class,lock.root()));
+        ) SELECT name FROM ancestors WHERE parent_id IS NOT NULL
+          AND (?::uuid IS NULL OR level<(SELECT level FROM ancestors WHERE id=?)) ORDER BY level DESC
+        """,String.class,id,access.anchor(),access.anchor());
+    return href(parts,db.queryForObject("SELECT folder FROM public.file_nodes WHERE id=?",Boolean.class,id));
   }
+
+  String lockHref(Lock lock){return rootHref(lock.root());}
 
   record LockResult(Lock value,boolean created,String rootHref){}
 
@@ -513,7 +538,8 @@ class FileTree {
         if(node==null||tokens.size()!=1)throw new DavException(412,null);
         var lock=locks(node).stream().filter(l->tokens.contains(l.uri())&&l.root().equals(node.id()))
             .findFirst().orElseThrow(()->new DavException(412,null));
-        db.update("UPDATE public.file_locks SET expires_at=now()+interval '10 minutes' WHERE token=? AND holder=?",lock.token(),owner);
+        if(db.update("UPDATE public.file_locks SET expires_at=now()+interval '10 minutes' WHERE token=? AND holder=?",
+            lock.token(),access.user(owner))!=1)throw new DavException(403,null);
         return locks(node).stream().filter(l->l.token().equals(lock.token())).findFirst().orElseThrow();
       }
       var info=parse(body);
@@ -538,7 +564,7 @@ class FileTree {
       var token=db.queryForObject("""
           INSERT INTO public.file_locks(root_id,holder,owner_xml,shared,recursive,expires_at)
           VALUES (?,?,?,?,?,now()+interval '10 minutes') RETURNING token
-          """,UUID.class,node.id(),owner,holder==null?null:propertyBytes(holder),shared,recursive);
+          """,UUID.class,node.id(),access.user(owner),holder==null?null:propertyBytes(holder),shared,recursive);
       return locks(node).stream().filter(l->l.token().equals(token)).findFirst().orElseThrow();
   }
 
@@ -549,7 +575,7 @@ class FileTree {
       if(header==null||!header.startsWith("<")||!header.endsWith(">"))throw new DavException(400,null);
       var lock=locks(node).stream().filter(l->header.equals("<"+l.uri()+">")).findFirst()
           .orElseThrow(()->new DavException(409,d("lock-token-matches-request-uri")));
-      if(db.update("DELETE FROM public.file_locks WHERE holder=? AND token=?",owner,lock.token())!=1)
+      if(db.update("DELETE FROM public.file_locks WHERE holder=? AND token=?",access.user(owner),lock.token())!=1)
         throw new DavException(403,null);
     });
   }
@@ -577,7 +603,7 @@ class FileTree {
   }
 
   String sync(UUID owner,Node folder,String token,int limit,java.util.function.BiConsumer<String,Node> emit){
-    var page=window(owner,folder,token);
+    var page=window(owner,folder,access.internal(token));
     var names=db.queryForList("""
         SELECT name FROM (
           SELECT DISTINCT ON (name) name,node_id FROM public.file_changes
@@ -597,14 +623,14 @@ class FileTree {
       emit.accept(name,item);
     }
     db.update("DELETE FROM public.file_pages WHERE folder_id=? AND expires_at<=now()",folder.id());
-    if(names.size()<=limit)return "urn:busystack:files:"+folder.id()+":"+page.through();
+    if(names.size()<=limit)return access.external("urn:busystack:files:"+folder.id()+":"+page.through());
     var cursor=page.next(names.get(limit-1));
-    return PAGE+db.queryForObject("""
+    return access.external(PAGE+db.queryForObject("""
         INSERT INTO public.file_pages(owner_id,folder_id,from_revision,through_revision,initial,last_name)
         VALUES (?,?,?,?,?,?)
         ON CONFLICT(owner_id,folder_id,from_revision,through_revision,initial,last_name)
         DO UPDATE SET expires_at=EXCLUDED.expires_at RETURNING id
-        """,UUID.class,owner,folder.id(),cursor.after(),cursor.through(),cursor.initial(),cursor.lastKey());
+        """,UUID.class,owner,folder.id(),cursor.after(),cursor.through(),cursor.initial(),cursor.lastKey()));
   }
 
   static boolean partial(String token){return token.startsWith(PAGE);}

@@ -190,3 +190,26 @@ DAV:acl-principal-prop-set. Nested properties resolve within the configured
 origin and the authorized resource tree. External references never trigger
 an HTTP request. Expansion has a 16-level nesting bound and a 10,000-response
 work bound in addition to the shared XML response budget.
+
+## Sharing folders
+
+The owner replaces the direct grant list with ACL on a folder. Submit up to
+1,000 DAV:ace entries under DAV:acl, one per distinct user or group. Each
+DAV:principal contains its principal URL in DAV:href. Use DAV:grant with
+DAV:read and optionally DAV:write. Remove explicit grants with an empty
+DAV:acl. The protected owner entry remains. Use the administration page
+to create groups or change membership with a recent passkey verification.
+
+Recipients request GET /api/v1/shares with DAV authentication and open the
+returned DAV href. Each mount is rooted at the granted folder ID. The grant
+applies to its descendants. Use a writable mount to edit shared files. Paths,
+SEARCH scopes and COPY or MOVE destinations are confined to the same mount.
+History, trash and tus use the owner's personal namespace. Locks belong to
+the authenticated user. Writes use the owner's storage quota and publication
+rechecks the grant after the body has streamed. Removing a subtree cancels
+its direct grants. Restoring a subtree does not recreate those grants.
+
+Shared synchronization tokens are specific to the account, root and access
+generation. Checkpoints expire after 30 days of inactivity. Continuation
+pages retain the underlying 24-hour bound. After a grant or membership
+change, discard rejected tokens and start a fresh listing.

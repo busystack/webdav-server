@@ -18,11 +18,12 @@ import org.w3c.dom.Element;
 
 @Controller
 class FilesController {
-  private static final String METHODS="OPTIONS, GET, HEAD, PUT, DELETE, COPY, MOVE, MKCOL, PROPFIND, PROPPATCH, REPORT, SEARCH, LOCK, UNLOCK";
+  private static final String METHODS="OPTIONS, GET, HEAD, PUT, DELETE, COPY, MOVE, MKCOL, PROPFIND, PROPPATCH, REPORT, SEARCH, LOCK, UNLOCK, ACL";
+  private final FileAccess access;
   private final FileTree tree;
   private final BlobStore blobs;
 
-  FilesController(FileTree tree,BlobStore blobs){this.tree=tree;this.blobs=blobs;}
+  FilesController(FileTree tree,BlobStore blobs,FileAccess access){this.access=access;this.tree=tree;this.blobs=blobs;}
 
   @RequestMapping("/api/v1/principals/**")
   void principal(HttpServletRequest request,HttpServletResponse response,Authentication auth)throws IOException {
@@ -85,10 +86,10 @@ class FilesController {
     }
   }
 
-  @RequestMapping("/dav/**")
+  @RequestMapping({"/dav/**","/api/v1/shares/{folder}/**"})
   void handle(HttpServletRequest request,HttpServletResponse response,Authentication auth)throws IOException {
-    var owner=UUID.fromString(auth.getName());
     try{
+      var owner=access.open(UUID.fromString(auth.getName()));
       var path=tree.path(request.getRequestURI());
       switch(request.getMethod()){
         case "OPTIONS" -> {
@@ -138,6 +139,11 @@ class FilesController {
           xml(response,result.created()?201:200,bytes(root.getOwnerDocument()));
         }
         case "UNLOCK" -> {tree.unlock(owner,path,request);response.setStatus(204);}
+        case "ACL" -> {
+          var acl=parse(request.getInputStream().readNBytes(MAX_REQUEST+1));
+          tree.acl(owner,path,request,acl);
+          response.setStatus(200);
+        }
         case "PROPPATCH" -> {
           var body=parse(request.getInputStream().readNBytes(MAX_REQUEST+1));
           var edits=PropertyUpdate.parseRequest(body,
@@ -151,7 +157,7 @@ class FilesController {
             var result=tree.inspect(owner,path,request,node->{
               var directory=tree.directory(owner);
               if(!is(report,DAV,"expand-property"))
-                return directory.report(report,depths,false,null,Set.of(owner),null);
+                return directory.report(report,depths,false,null,access.principals(owner,node.id()),null);
               var expand=new ExpandProperty(report);
               var multi=add(document(),d("multistatus"));
               walk(owner,multi,node,path,expand.selection(),tree.quota(owner),ExpandProperty.depth(depths));
@@ -183,7 +189,7 @@ class FilesController {
                 text(found,d("status"),"HTTP/1.1 200 OK");
               }else properties(owner,root,item,relative,report,quota);
             });
-            SyncWindow.finish(root,tree.href(path,true),next,FileTree.partial(next));
+            SyncWindow.finish(root,tree.href(path,true),next,FileTree.partial(next)||FileAccess.partial(next));
             return bytes(root.getOwnerDocument());
           });
           xml(response,207,data);
@@ -207,8 +213,7 @@ class FilesController {
     }catch(DavException failure){
       if(failure.status()==405)response.setHeader("Allow",METHODS);
       if(failure.condition()!=null){
-        var error=add(document(),d("error"));
-        add(error,failure.condition());
+        var error=DavErrors.append(document(),failure.condition(),failure.failingHref(),failure.requiredPrivilege());
         xml(response,failure.status(),bytes(error.getOwnerDocument()));
       }else response.setStatus(failure.status());
     }
@@ -262,6 +267,7 @@ class FilesController {
         d("supportedlock"),d("lockdiscovery"),d("quota-used-bytes"),d("quota-available-bytes")));
     var dead=PropertyUpdate.decode(node.dead());
     valid.addAll(dead.keySet());
+    valid.addAll(DavAcl.PROPERTIES);
     valid.add(d("supported-query-grammar-set"));
     valid.addAll(List.of(d("owner"),d("current-user-principal"),d("principal-collection-set"),d("supported-report-set")));
     if(node.folder())valid.add(d("sync-token"));
@@ -270,6 +276,7 @@ class FilesController {
     if(prop!=null)for(var item:children(prop))wanted.add(name(item));
     else{
       wanted.addAll(valid);
+      if(!names)wanted.removeAll(DavAcl.PROPERTIES);
       if(!names)wanted.removeAll(Set.of(d("owner"),d("current-user-principal"),d("principal-collection-set"),d("supported-query-grammar-set"),d("quota-used-bytes"),d("quota-available-bytes"),d("sync-token"),d("supported-report-set")));
       var include=selection==null?null:child(selection,DAV,"include");
       if(include!=null)for(var item:children(include))wanted.add(name(item));
@@ -280,12 +287,14 @@ class FilesController {
       var status=add(response,d("propstat"));var values=add(status,d("prop"));
       for(var key:keys){
         if(!found||names){add(values,key);continue;}
+        if(DavAcl.PROPERTIES.contains(key)){access.properties(values,key,actor,node,tree::rootHref);continue;}
         if(dead.containsKey(key)){appendCopy(values,parse(dead.get(key)));continue;}
         switch(key.getLocalPart()){
           case "supported-query-grammar-set" ->
               add(add(add(add(values,key),d("supported-query-grammar")),d("grammar")),d("basicsearch"));
-          case "sync-token" -> text(values,key,node.token());
-          case "owner","current-user-principal" -> text(add(values,key),d("href"),tree.directory(actor).href(actor));
+          case "sync-token" -> text(values,key,access.external(node.token()));
+          case "current-user-principal" -> text(add(values,key),d("href"),tree.directory(actor).href(access.user(actor)));
+          case "owner" -> text(add(values,key),d("href"),tree.directory(actor).href(actor));
           case "principal-collection-set" -> text(add(values,key),d("href"),tree.directory(actor).href(null));
           case "supported-report-set" -> {
             var reports=add(values,key);

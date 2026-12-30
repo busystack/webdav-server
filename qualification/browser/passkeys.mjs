@@ -91,6 +91,20 @@ try {
   await form.locator('[name=displayName]').fill('New account');
   await form.locator('[name=password]').fill(randomBytes(24).toString('hex'));
   await submit('Create account','/admin');
+  stage='group administration';
+  await page.locator('form[action$="/admin/groups"] [name=name]').fill('Fixture group');
+  await click('Create group');
+  const group=await page.locator('p[role=status] code').textContent();
+  assert.ok(/^[0-9a-f-]{36}$/.test(group));
+  for(const operation of ['add','remove']) {
+    const form=page.locator('form[action$="/admin/groups/members"]');
+    await form.locator('[name=group]').fill(group);
+    await form.locator('[name=username]').fill('new-user');
+    await form.locator('select').selectOption(operation);
+    await Promise.all([page.waitForResponse(r=>r.request().method()==='POST' &&
+      r.url().endsWith('/admin/groups/members') && r.status()===302),click('Save membership')]);
+    await page.getByText('Membership saved.',{exact:true}).waitFor();
+  }
   const disable=page.locator('form[action$="/admin/accounts/disable"]');
   await disable.locator('[name=username]').fill('new-user');
   await disable.locator('[name=confirmed]').check();
