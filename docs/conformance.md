@@ -78,6 +78,16 @@ must still be unable to read the first identity's private resource.
 This browser scenario uses the filesystem. The separate Garage test checks
 the database and retained S3 objects after restore.
 
+## Database upgrade
+
+FileMigrationIT starts PostgreSQL 18.6 with common and WebDAV V1 through V7
+and an existing owner's root folder. A conflicting fixture index makes the
+last statement of V8 fail. The test requires rollback of the added column
+and no V8 history entry. After removing only the fixture index it retries
+through the production migration strategy, compares the earlier checksums,
+verifies the same root UUID with unknown creation time and confirms that
+a new folder's recorded timestamp survives another migration and validation.
+
 ## Qualification boundary
 
 purgeAndCleanupProtectAnOpenStreamThroughLeaseRenewal pauses a 32 MiB

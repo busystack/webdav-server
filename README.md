@@ -262,13 +262,23 @@ Allow and DASL. Explicitly request DAV:supported-method-set for the methods
 on that resource. DAV:supported-query-grammar-set and query-schema-discovery
 describe basicsearch. Each request selects a single scope at depth 0, 1 or
 infinity. Search and order by displayname, getcontentlength, getcontenttype,
-getlastmodified or getetag. String comparison is case sensitive. The optional
+creationdate, getlastmodified or getetag. Supply an ISO 8601 time with a UTC
+offset when comparing either date. String comparison is case sensitive. The optional
 like operator supports percent and underscore with backslash escaping. The
 is-defined operator also checks namespace-qualified dead properties and
 live property availability using the same inventory as PROPFIND. The
 server rejects unsupported operators, typed literals and caseless requests
 with 422. It does not inspect file contents. A 207 with 507 on the arbiter
 indicates partial results. At most 500 matching entries are returned.
+
+WebDAV migration V8 records DAV:creationdate for both files and folders.
+A rename, overwrite by PUT or restoration of the same resource retains
+the timestamp. COPY creates a different resource and a new timestamp.
+An older resource has no reliable creation time. For those resources an
+explicit request returns 404 for this property and SEARCH treats it as
+undefined. During an upgrade keep a backup with matching database and
+object data. An incompatible schema stops startup. Correct the reported
+conflict before retrying the same release and keep Flyway history intact.
 
 Use DAV:sync-collection with Depth 0 and sync-level 1 on a folder. Submit an
 empty sync-token for the initial listing. On 507 within 207, repeat with the
