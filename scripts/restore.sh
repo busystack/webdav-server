@@ -39,9 +39,9 @@ DECLARE
   affected integer;
 BEGIN
   IF NOT EXISTS (SELECT 1 FROM dav_common_migrations.flyway_schema_history WHERE version='1' AND success)
-     OR NOT EXISTS (SELECT 1 FROM webdav_migrations.flyway_schema_history WHERE version='6' AND success)
+     OR NOT EXISTS (SELECT 1 FROM webdav_migrations.flyway_schema_history WHERE version='7' AND success)
      OR EXISTS (SELECT 1 FROM dav_common_migrations.flyway_schema_history WHERE NOT success OR version <> '1')
-     OR EXISTS (SELECT 1 FROM webdav_migrations.flyway_schema_history WHERE NOT success OR version NOT IN ('1','2','3','4','5','6')) THEN
+     OR EXISTS (SELECT 1 FROM webdav_migrations.flyway_schema_history WHERE NOT success OR version NOT IN ('1','2','3','4','5','6','7')) THEN
     RAISE EXCEPTION 'Unsupported migration history. Keep the application stopped.';
   END IF;
   DELETE FROM public.file_downloads;
