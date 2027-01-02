@@ -57,6 +57,18 @@ class FileTreeIT {
         .containsSubsequence("before","extension","getetag","after");
     assertThat(sendAs("PROPFIND",path,read.replace("</propfind>","<propname/></propfind>"),
         aliceAuth,"Depth","0").statusCode()).isEqualTo(400);
+    for(String selectors:List.of("<include><owner/></include>","<allprop/><propname/>",
+        "<prop><displayname>value</displayname></prop>","<allprop/><include/><include/>")){
+      var bad="<propfind xmlns='DAV:'>"+selectors+"</propfind>";
+      assertThat(sendAs("PROPFIND",path,bad,aliceAuth,"Depth","0").statusCode()).as(selectors).isEqualTo(400);
+    }
+    for(String selectors:List.of("<include><owner/></include>"+extension+"<allprop/>",
+        "<allprop/>"+extension+"<include><owner/></include>")){
+      var query="<propfind xmlns='DAV:'>"+selectors+"</propfind>";
+      var response=sendAs("PROPFIND",path,query,aliceAuth,"Depth","0");
+      assertThat(response.statusCode()).isEqualTo(207);
+      assertThat(response.body()).contains("displayname","owner","/principals/"+alice+"/");
+    }
     assertThat(sendAs("PUT",path+"f","wrong",aliceAuth,"If","(Not <DAV:no-lock>)",
         "If","(Not <DAV:no-lock>)").statusCode()).isEqualTo(400);
     var alternative="</team/dav/missing/child> (<DAV:no-lock>) </team/dav/extensions/f> (Not <DAV:no-lock>)";

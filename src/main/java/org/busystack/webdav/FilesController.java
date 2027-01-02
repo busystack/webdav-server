@@ -71,10 +71,13 @@ class FilesController {
   private static Element propfind(byte[] body){
     if(body.length==0)return null;
     var request=parse(body);
-    var commands=children(request,DAV,"allprop","propname","prop","include");
-    if(!is(request,DAV,"propfind")||commands.isEmpty()||commands.size()>2
-        ||is(commands.getFirst(),DAV,"include")
-        ||commands.size()==2&&(!is(commands.getFirst(),DAV,"allprop")||!is(commands.getLast(),DAV,"include")))
+    // RFC 4918 §§14.20, 17 and Appendix A.3. The selector is exclusive.
+    // Its optional include may precede or follow allprop.
+    if(!is(request,DAV,"propfind")||children(request,DAV,"allprop","propname","prop").size()!=1
+        ||child(request,DAV,"include")!=null&&child(request,DAV,"allprop")==null)
+      throw new DavException(400,null);
+    var prop=child(request,DAV,"prop");
+    if(prop!=null&&children(prop).stream().anyMatch(item->!scalarText(item).isBlank()))
       throw new DavException(400,null);
     return request;
   }
@@ -318,7 +321,7 @@ class FilesController {
     return result;
   }
 
-  private void stream(HttpServletRequest request,HttpServletResponse response,FileTree.Node node)throws IOException{
+  void stream(HttpServletRequest request,HttpServletResponse response,FileTree.Node node)throws IOException{
     Instant modified=ModificationDates.effective(node.modified(),Instant.now());
     response.setHeader("ETag",node.etag());
     response.setHeader("Last-Modified",HttpDateValues.format(modified));
