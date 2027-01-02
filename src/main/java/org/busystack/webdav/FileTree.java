@@ -405,11 +405,12 @@ class FileTree {
     db.update("DELETE FROM public.file_downloads WHERE id=?",download.lease());
   }
 
-  List<String> methods(UUID owner,List<String> path) {
+  record Capabilities(List<String> methods,boolean collection){}
+  Capabilities capabilities(UUID owner,List<String> path) {
     return tx.execute(status->{
       Node current=lookup(root(owner),path).node();
-      if(current==null)return List.of("OPTIONS","PUT","MKCOL","LOCK");
-      return FileProperties.methods(current.folder(),path.isEmpty(),access.anchor()!=null);
+      if(current==null)return new Capabilities(List.of("OPTIONS","PUT","MKCOL","LOCK"),false);
+      return new Capabilities(FileProperties.methods(current.folder(),path.isEmpty(),access.anchor()!=null),current.folder());
     });
   }
 

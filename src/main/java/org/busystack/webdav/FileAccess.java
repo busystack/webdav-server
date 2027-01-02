@@ -149,13 +149,16 @@ class FileAccess {
     var read=new Privilege("read","Read data and visible properties",false,
         new Privilege("read-current-user-privilege-set","Read your privileges",true),
         new Privilege("read-acl","Read visible access entries",true));
-    var props=new Privilege("write-properties","Change writable properties",true);
+    // RFC 3744 §§3.9–3.12. Even a non-collection's write aggregate
+    // contains bind and unbind. These abstract names convey no extra methods.
+    var write=new Privilege("write","Edit properties and supported data or membership",false,
+        new Privilege("write-properties","Change writable properties",true),
+        new Privilege("write-content","Replace existing file contents",true),
+        new Privilege("bind","Create members of a collection",true),
+        new Privilege("unbind","Remove members of a collection",true));
     var unlock=new Privilege("unlock","Remove locks held by others",false);
-    if(!folder)return new Privilege("all","All file privileges",false,read,unlock,
-        new Privilege("write","Edit files",false,props,new Privilege("write-content","Replace content",true)));
-    return new Privilege("all","All folder privileges",false,read,unlock,
-        new Privilege("write","Modify folder contents",false,props,
-            new Privilege("bind","Create members",true),new Privilege("unbind","Remove members",true)),
+    if(!folder)return new Privilege("all","All file privileges",false,read,write,unlock);
+    return new Privilege("all","All folder privileges",false,read,write,unlock,
         new Privilege("write-acl","Manage sharing",false));
   }
 
@@ -213,7 +216,7 @@ class FileAccess {
         value->directory(owner).grantTarget(value,deployment.publicBaseUrl()));
     for(var privileges:entries.values())
       if(!privileges.contains(d("read"))||!Set.of(d("read"),d("write")).containsAll(privileges))
-        throw new DavException(403,d("not-supported-privilege"));
+        throw new DavException(403,d("no-ace-conflict"));
     var current=grants(node.id()).stream().filter(g->g.root.equals(node.id())).toList();
     var desired=entries.entrySet().stream().map(e->new Grant(node.id(),e.getKey(),e.getValue().contains(d("write")))).toList();
     if(current.equals(desired))return;

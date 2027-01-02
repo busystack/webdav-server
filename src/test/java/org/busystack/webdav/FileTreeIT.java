@@ -75,6 +75,123 @@ class FileTreeIT {
     assertThat(sendAs("PUT",path+"f","yes",aliceAuth,"If",alternative).statusCode()).isEqualTo(201);
   }
 
+  // RFC 3744 §§3.1–3.12, 5.3–5.7. The oracle describes policy directly,
+  // without asking the server's XML renderer or grant resolver for expectations.
+  private static List<Element> davChildren(Element parent,String key){
+    var list=new java.util.ArrayList<Element>();
+    for(var child=parent.getFirstChild();child!=null;child=child.getNextSibling())
+      if(child instanceof Element e && "DAV:".equals(e.getNamespaceURI())
+          && (key==null||key.equals(e.getLocalName())))list.add(e);
+    return list;
+  }
+
+  private static Element direct(Element parent,String key){
+    var nodes=davChildren(parent,key);
+    assertThat(nodes).as("DAV:"+key).hasSize(1);
+    return nodes.getFirst();
+  }
+
+  private static String privilegeName(Element property){
+    return direct(direct(property,"privilege"),null).getLocalName();
+  }
+
+  private static void verifyHierarchy(Element privileges,boolean collection){
+    var top=direct(privileges,"supported-privilege");
+    assertThat(privilegeName(top)).isEqualTo("all");
+    var leaves=java.util.Set.of("write-content","write-properties","bind","unbind",
+        "read-acl","read-current-user-privilege-set");
+    var stack=new java.util.ArrayDeque<Element>();
+    var names=new java.util.HashSet<String>();
+    stack.push(top);
+    while(!stack.isEmpty()){
+      var item=stack.pop();
+      String key=privilegeName(item);
+      assertThat(names.add(key)).as("duplicate privilege %s",key).isTrue();
+      var description=direct(item,"description");
+      assertThat(description.getTextContent()).isNotBlank();
+      assertThat(description.getAttributeNS(javax.xml.XMLConstants.XML_NS_URI,"lang")).isNotBlank();
+      assertThat(davChildren(item,"abstract")).hasSize(leaves.contains(key)?1:0);
+      var sub=davChildren(item,"supported-privilege");
+      var expected=switch(key){
+        case "all" -> collection?List.of("read","write","unlock","write-acl"):List.of("read","write","unlock");
+        case "write" -> List.of("write-content","write-properties","bind","unbind");
+        case "read" -> List.of("read-acl","read-current-user-privilege-set");
+        default -> List.<String>of();
+      };
+      assertThat(sub.stream().map(FileTreeIT::privilegeName).toList())
+          .as("children of %s on %s",key,collection?"folder":"file").containsExactlyInAnyOrderElementsOf(expected);
+      stack.addAll(sub);
+    }
+  }
+
+  @Test
+  void writeAggregateIsCompleteAndOnlyConcreteGrantsAuthorizeWrites()throws Exception{
+    assertThat(sendAs("MKCOL","/roles/","",aliceAuth).statusCode()).isEqualTo(201);
+    assertThat(sendAs("PUT","/roles/file","original",aliceAuth).statusCode()).isEqualTo(201);
+    var mount=grantFolder("roles",true);
+    String ask="<propfind xmlns='DAV:'><prop><supported-privilege-set/><acl-restrictions/>"
+        +"<acl/><inherited-acl-set/></prop></propfind>";
+    for(String name:List.of("","file"))for(boolean recipient:List.of(true,false)){
+      var response=recipient?shared("PROPFIND",mount+name,ask,"Depth","0")
+          :sendAs("PROPFIND","/roles/"+name,ask,aliceAuth,"Depth","0");
+      assertThat(response.statusCode()).isEqualTo(207);
+      var body=org.busystack.dav.protocol.DavXml.parse(response.body().getBytes(StandardCharsets.UTF_8));
+      var properties=direct(direct(direct(body,"response"),"propstat"),"prop");
+      verifyHierarchy(direct(properties,"supported-privilege-set"),name.isEmpty());
+      direct(direct(properties,"acl-restrictions"),"grant-only");
+      direct(direct(properties,"acl-restrictions"),"no-invert");
+      var entries=davChildren(direct(properties,"acl"),"ace");
+      assertThat(entries).hasSize(2);
+      direct(entries.getFirst(),"protected");
+      var inherited=davChildren(entries.getLast(),"inherited");
+      assertThat(inherited).hasSize(name.isEmpty()?0:1);
+      if(!name.isEmpty()){
+        var parent=direct(inherited.getFirst(),"href").getTextContent();
+        assertThat(parent).endsWith(recipient?"/team/api/v1/shares"+mount:"/team/dav/roles/");
+        assertThat(direct(direct(properties,"inherited-acl-set"),"href").getTextContent()).isEqualTo(parent);
+      }
+    }
+    for(String privilege:List.of("bind","unbind","write-content","write-properties","read-acl",
+        "read-current-user-privilege-set")){
+      var forbidden="<acl xmlns='DAV:'><ace><principal><href>/team/api/v1/principals/"+bob
+          +"/</href></principal><grant><privilege><"+privilege+"/></privilege></grant></ace></acl>";
+      var denied=sendAs("ACL","/roles/",forbidden,aliceAuth);
+      assertThat(denied.statusCode()).isEqualTo(403);
+      assertThat(denied.body()).contains("no-abstract");
+    }
+    assertThat(shared("ACL",mount,"<acl xmlns='DAV:'/>").body()).contains("need-privileges","write-acl");
+    assertThat(shared("PUT",mount+"file","editor").statusCode()).isEqualTo(204);
+    assertThat(shared("MKCOL",mount+"child/","").statusCode()).isEqualTo(201);
+    assertThat(shared("PROPPATCH",mount+"file","<propertyupdate xmlns='DAV:'>"
+        +"<set><prop><displayname>new name</displayname></prop></set></propertyupdate>").body()).contains("200 OK");
+    assertThat(shared("DELETE",mount+"child/","").statusCode()).isEqualTo(204);
+    grantFolder("roles",false);
+    assertThat(shared("MKCOL",mount+"x/","").statusCode()).isEqualTo(403);
+    assertThat(shared("DELETE",mount+"file","").statusCode()).isEqualTo(403);
+    assertThat(sendAs("GET","/roles/file","",aliceAuth).body()).isEqualTo("editor");
+  }
+
+  @Test
+  void optionsAndReportsRespectTargetKindsAndDownloadsUseASafeName()throws Exception{
+    var file="/non-ascii-%E2%82%AC.exe";
+    assertThat(sendAs("PUT",file,"payload",aliceAuth).statusCode()).isEqualTo(201);
+    for(String method:List.of("GET","HEAD")){
+      var result=sendAs(method,file,"",aliceAuth);
+      assertThat(result.statusCode()).isEqualTo(200);
+      assertThat(result.headers().firstValue("Content-Disposition")).contains("attachment; filename=\"download.bin\"");
+    }
+    for(String name:List.of("/",file,"/absent")){
+      var result=sendAs("OPTIONS",name,"",aliceAuth);
+      assertThat(result.statusCode()).isEqualTo(200);
+      var dav=result.headers().firstValue("DAV").orElseThrow();
+      assertThat(dav.contains("sync-collection")).isEqualTo(name.equals("/"));
+      if(name.equals("/"))assertThat(dav).contains("access-control");
+      if(name.equals("/absent"))assertThat(result.headers().firstValue("Allow").orElseThrow()).contains("MKCOL");
+    }
+    assertThat(sendAs("REPORT",file,"<sync-collection xmlns='DAV:'><sync-token/><sync-level>1</sync-level>"
+        +"<prop><getetag/></prop></sync-collection>",aliceAuth).body()).contains("supported-report");
+  }
+
   private static final String LOCK_INFO="<lockinfo xmlns='DAV:'><lockscope><exclusive/></lockscope>"
       +"<locktype><write/></locktype></lockinfo>";
 
@@ -844,7 +961,8 @@ class FileTreeIT {
     assertThat(sendAs("PUT","/shared/a","blocked",aliceAuth,"If","("+key+")").statusCode()).isEqualTo(423);
     assertThat(shared("UNLOCK",mount+"a","","Lock-Token",key).statusCode()).isEqualTo(204);
     var sync="<sync-collection xmlns='DAV:'><sync-token></sync-token><sync-level>1</sync-level>"
-        +"<limit><nresults>1</nresults></limit></sync-collection>";
+        +"<limit><nresults>1</nresults></limit><prop><getetag/></prop></sync-collection>";
+    assertThat(shared("REPORT",mount,sync.replace("<prop><getetag/></prop>","")).statusCode()).isEqualTo(400);
     var first=shared("REPORT",mount,sync);
     assertThat(first.statusCode()).isEqualTo(207);
     String cursor=token(first.body());

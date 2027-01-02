@@ -135,10 +135,11 @@ class FilesController {
     try{
       switch(request.getMethod()){
         case "OPTIONS" -> {
-          var supported=tree.methods(owner,path);
-          response.setHeader("Allow",String.join(", ",supported));
-          response.setHeader("DAV","1, 2, access-control, extended-mkcol, sync-collection");
-          if(supported.contains("SEARCH"))response.setHeader("DASL","<DAV:basicsearch>");
+          var supported=tree.capabilities(owner,path);
+          response.setHeader("Allow",String.join(", ",supported.methods()));
+          response.setHeader("DAV","1, 2, access-control, extended-mkcol"+
+              (supported.collection()?", sync-collection":""));
+          if(supported.methods().contains("SEARCH"))response.setHeader("DASL","<DAV:basicsearch>");
         }
         case "SEARCH" -> {
           response.setHeader("Cache-Control","no-store");
@@ -228,6 +229,7 @@ class FilesController {
           }
           if(!is(report,DAV,"sync-collection"))throw new DavException(403,d("supported-report"));
           if(!depths.isEmpty()&&!depths.equals(List.of("0")))throw new DavException(400,null);
+          SyncWindow.validate(report);
           if(!"1".equals(scalarText(required(report,DAV,"sync-level"))))
             throw new DavException(403,d("sync-traversal-supported"));
           var token=scalarText(required(report,DAV,"sync-token"));
@@ -242,10 +244,6 @@ class FilesController {
                 var missing=add(root,d("response"));
                 text(missing,d("href"),tree.href(relative,false));
                 text(missing,d("status"),"HTTP/1.1 404 Not Found");
-              }else if(child(report,DAV,"prop")==null){
-                var found=add(root,d("response"));
-                text(found,d("href"),tree.href(relative,item.folder()));
-                text(found,d("status"),"HTTP/1.1 200 OK");
               }else properties(owner,root,item,relative,report,quota);
             });
             SyncWindow.finish(root,tree.href(path,true),next,FileTree.partial(next)||FileAccess.partial(next));
@@ -296,7 +294,7 @@ class FilesController {
         xml(response,207,bytes(multi.getOwnerDocument()));
         return;
       }
-      if(failure.status()==405)response.setHeader("Allow",String.join(", ",tree.methods(owner,path)));
+      if(failure.status()==405)response.setHeader("Allow",String.join(", ",tree.capabilities(owner,path).methods()));
       if(failure.condition()!=null){
         var error=DavErrors.append(document(),failure.condition(),failure.failingHref(),failure.requiredPrivilege());
         xml(response,failure.status(),bytes(error.getOwnerDocument()));
@@ -329,7 +327,9 @@ class FilesController {
     response.setHeader("ETag",node.etag());
     response.setHeader("Last-Modified",HttpDateValues.format(modified));
     response.setHeader("Accept-Ranges","bytes");
-    response.setHeader("Content-Disposition","attachment");
+    // File names and media metadata are controlled by the writer, including
+    // shared-folder authors. Never suggest an executable extension to a browser.
+    response.setHeader("Content-Disposition","attachment; filename=\"download.bin\"");
     if(HttpConditions.notModified(request,node.etag(),modified)){response.setStatus(304);return;}
     long start=0,count=node.length();
     boolean head=request.getMethod().equals("HEAD");
