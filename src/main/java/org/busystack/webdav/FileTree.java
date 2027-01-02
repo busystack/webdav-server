@@ -106,16 +106,24 @@ class FileTree {
 
   void requireCurrent(UUID owner) {
     var auth=org.springframework.security.core.context.SecurityContextHolder.getContext().getAuthentication();
-    if(!accounts.isClientAccessCurrent(owner) ||
-        !org.busystack.dav.security.CurrentClient.current(auth,access.user(owner),db,introspector))throw new DavException(403,null);
+    // Basic and Digest authenticate a credential, not a fresh upstream login.
+    // A writable mount charges the owner, but the writer is a different account.
+    UUID actor=access.user(owner);
+    if(!accounts.isClientAccessCurrent(owner)
+        || !actor.equals(owner) && !accounts.isClientAccessCurrent(actor)
+        || !org.busystack.dav.security.CurrentClient.current(auth,actor,db,introspector))
+      throw new DavException(403,null);
   }
 
   private Node root(UUID user) {
-    if(db.queryForList("SELECT id FROM public.accounts WHERE id=? AND enabled FOR UPDATE",UUID.class,user).isEmpty()
-        || !accounts.isClientAccessCurrent(user))throw new DavException(403,null);
+    // Take both account locks in a fixed order, including for reciprocal shares.
+    // The body stream runs between transactions and holds neither lock.
+    UUID actor=access.user(user);
+    if(db.queryForList("SELECT id FROM public.accounts WHERE id IN (?,?) AND enabled ORDER BY id FOR UPDATE",
+        UUID.class,user,actor).size()!=(actor.equals(user)?1:2))throw new DavException(403,null);
+    requireCurrent(user);
     if(access.anchor()!=null){
       access.check(user);
-      requireCurrent(user);
       return db.queryForObject(SELECT+" n.owner_id=? AND n.id=?",this::row,user,access.anchor());
     }
     db.update("INSERT INTO public.file_quota(owner_id,quota) VALUES (?,?) ON CONFLICT DO NOTHING",user,initialQuota);
@@ -244,7 +252,6 @@ class FileTree {
 
   Publication publish(UUID owner,List<String> path,HttpServletRequest r,Ticket ticket,BlobStore.Stored stored){
     var root=root(owner);
-    requireCurrent(owner);
     Target target=lookup(root,path);
     checkPublication(root,target,path,r);
     if(!ticket.parent().equals(target.parent().id())

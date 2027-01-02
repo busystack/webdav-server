@@ -38,6 +38,63 @@ import org.w3c.dom.Element;
     classMode = org.springframework.test.annotation.DirtiesContext.ClassMode.AFTER_CLASS)
 @Testcontainers
 class FileTreeIT {
+  private String grantFolder(String name,boolean writable)throws Exception{
+    String grant="<acl xmlns='DAV:'><ace><principal><href>/team/api/v1/principals/"+bob
+        +"/</href></principal><grant><privilege><read/></privilege>"
+        +(writable?"<privilege><write/></privilege>":"")+"</grant></ace></acl>";
+    assertThat(sendAs("ACL","/"+name+"/",grant,aliceAuth).statusCode()).isEqualTo(200);
+    return "/"+jdbc.queryForObject("SELECT id FROM public.file_nodes WHERE owner_id=? AND name=?",
+        UUID.class,alice,name)+"/";
+  }
+
+  @Test
+  void streamedSharedPutRevalidatesTheWriterAfterStaging()throws Exception{
+    assertThat(sendAs("MKCOL","/publication/","",aliceAuth).statusCode()).isEqualTo(201);
+    var file="/publication/item";
+    assertThat(sendAs("PUT",file,"first",aliceAuth).statusCode()).isEqualTo(201);
+    var mount=grantFolder("publication",true);
+    assertThat(shared("PUT",mount+"item","second").statusCode()).isEqualTo(204);
+    var before=sendAs("GET",file,"",aliceAuth);
+    String metadata="SELECT id,current_version,revision FROM public.file_nodes WHERE owner_id=? ORDER BY id";
+    var state=jdbc.queryForList(metadata,alice);
+    for(String race:List.of("policy","downgrade","revocation")){
+      var pipe=new java.io.PipedInputStream();
+      var put=HttpRequest.newBuilder(URI.create("https://127.0.0.1:"+port+"/team/api/v1/shares"+mount+"item"))
+          .header("Authorization",bobAuth).PUT(HttpRequest.BodyPublishers.ofInputStream(()->pipe)).build();
+      CompletableFuture<HttpResponse<String>> pending;
+      try(var output=new java.io.PipedOutputStream(pipe)){
+        pending=http.sendAsync(put,HttpResponse.BodyHandlers.ofString());
+        output.write("part".getBytes(StandardCharsets.UTF_8));
+        output.flush();
+        // The quota reservation proves authentication and the initial transaction completed.
+        String reserved="SELECT reserved FROM public.file_quota WHERE owner_id=?";
+        for(int i=0;i<200 && !pending.isDone() &&
+            jdbc.queryForObject(reserved,Long.class,alice)!=4;i++)Thread.sleep(50);
+        assertThat(jdbc.queryForObject(reserved,Long.class,alice)).as(race).isEqualTo(4);
+        switch(race){
+          case "policy" -> jdbc.update("""
+              INSERT INTO public.external_identities(issuer,subject,account_id,source,last_verified_at)
+              VALUES ('https://fixture.test',?,?,'LINKED',now()-interval '1 day')
+              """,bob.toString(),bob);
+          case "downgrade" -> grantFolder("publication",false);
+          case "revocation" -> jdbc.update("UPDATE public.dav_credentials SET revoked_at=now() WHERE account_id=?",bob);
+        }
+        output.write(42);
+      }
+      assertThat(pending.get(30,java.util.concurrent.TimeUnit.SECONDS).statusCode())
+          .as(race).isEqualTo(race.equals("downgrade")?412:403);
+      var after=sendAs("GET",file,"",aliceAuth);
+      assertThat(after.body()).isEqualTo("second");
+      assertThat(after.headers().firstValue("ETag")).isEqualTo(before.headers().firstValue("ETag"));
+      assertThat(jdbc.queryForList(metadata,alice)).isEqualTo(state);
+      assertThat(jdbc.queryForObject("SELECT used=11 AND reserved=0 FROM public.file_quota WHERE owner_id=?",
+          Boolean.class,alice)).isTrue();
+      assertThat(jdbc.queryForObject("SELECT count(*) FROM public.file_versions WHERE owner_id=?",
+          Integer.class,alice)).isEqualTo(2);
+      if(race.equals("policy"))jdbc.update("DELETE FROM public.external_identities WHERE account_id=?",bob);
+      if(race.equals("downgrade"))grantFolder("publication",true);
+    }
+  }
   @org.junit.jupiter.api.io.TempDir static java.nio.file.Path files;
   @Container
   static final PostgreSQLContainer POSTGRES =
