@@ -1,0 +1,4 @@
+The executable includes BusyStack DAV Common and the Maven runtime dependencies
+listed with their versions and license metadata in the accompanying CycloneDX
+SBOM. Spring-derived PostgreSQL identity DDL is attributed in the common JAR.
+The AWS SDK for Java v2 is distributed under the Apache License 2.0.

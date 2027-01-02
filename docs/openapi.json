@@ -1,0 +1,919 @@
+{
+  "openapi": "3.1.1",
+  "info": {
+    "title": "BusyStack WebDAV transfer and retention API",
+    "version": "1.0.0",
+    "description": "Resolve paths at the public base URL including any deployment prefix. Access is confined to the authenticated account. Clients use independent DAV grants over HTTPS. Restore and publication check current DAV conditions and locks. Browser sessions do not authenticate this API."
+  },
+  "security": [
+    {
+      "applicationPassword": []
+    },
+    {
+      "localToken": []
+    },
+    {
+      "digest": []
+    }
+  ],
+  "components": {
+    "securitySchemes": {
+      "applicationPassword": {
+        "type": "http",
+        "scheme": "basic",
+        "description": "Named DAV application password."
+      },
+      "localToken": {
+        "type": "http",
+        "scheme": "bearer",
+        "bearerFormat": "opaque",
+        "description": "Locally issued dav scope and /dav audience."
+      },
+      "digest": {
+        "type": "http",
+        "scheme": "digest",
+        "description": "Only with explicit HTTPS Digest configuration and a separate SHA-256 credential."
+      }
+    },
+    "schemas": {
+      "Revision": {
+        "type": "object",
+        "required": [
+          "id",
+          "bytes",
+          "checksum",
+          "mediaType",
+          "created",
+          "current"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "bytes": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "checksum": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{64}$"
+          },
+          "mediaType": {
+            "type": "string"
+          },
+          "created": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "current": {
+            "type": "boolean"
+          }
+        }
+      },
+      "Removed": {
+        "type": "object",
+        "required": [
+          "id",
+          "parent",
+          "name",
+          "folder",
+          "deleted"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "parent": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "name": {
+            "type": "string"
+          },
+          "folder": {
+            "type": "boolean"
+          },
+          "deleted": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "Problem": {
+        "type": "object",
+        "required": [
+          "status"
+        ],
+        "properties": {
+          "type": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "status": {
+            "type": "integer"
+          },
+          "detail": {
+            "type": "string"
+          },
+          "instance": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  },
+  "paths": {
+    "/api/v1/history": {
+      "get": {
+        "summary": "List file revisions in descending creation order, 100 per page",
+        "parameters": [
+          {
+            "name": "href",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Canonical DAV file URL or absolute path including the deployment prefix."
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0,
+              "default": 0,
+              "maximum": 2147483547
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Retained versions",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "items",
+                    "nextOffset"
+                  ],
+                  "properties": {
+                    "items": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/Revision"
+                      }
+                    },
+                    "nextOffset": {
+                      "type": [
+                        "integer",
+                        "null"
+                      ],
+                      "minimum": 0
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Rejected request. Typical statuses are 400, 401, 403, 404, 409, 412, 413, 415, 423 and 507. Authentication challenges may be bodyless.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/history/{version}/restore": {
+      "post": {
+        "summary": "Create a new revision from a retained version of this file",
+        "parameters": [
+          {
+            "name": "version",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "href",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Canonical DAV file URL or absolute path including the deployment prefix."
+          },
+          {
+            "name": "If",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "If-Match",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "If-None-Match",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "If-Unmodified-Since",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "New version is current",
+            "headers": {
+              "ETag": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Rejected request. Typical statuses are 400, 401, 403, 404, 409, 412, 413, 415, 423 and 507. Authentication challenges may be bodyless.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/trash": {
+      "get": {
+        "summary": "List removed entries for the current account",
+        "parameters": [
+          {
+            "name": "offset",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0,
+              "default": 0,
+              "maximum": 2147483547
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Deleted entries",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "items",
+                    "nextOffset"
+                  ],
+                  "properties": {
+                    "items": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/Removed"
+                      }
+                    },
+                    "nextOffset": {
+                      "type": [
+                        "integer",
+                        "null"
+                      ],
+                      "minimum": 0
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Rejected request. Typical statuses are 400, 401, 403, 404, 409, 412, 413, 415, 423 and 507. Authentication challenges may be bodyless.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/trash/{id}/restore": {
+      "post": {
+        "summary": "Restore to the original live parent if the name is unoccupied",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "If",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "If-Match",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "If-None-Match",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "If-Unmodified-Since",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "201": {
+            "description": "Restored",
+            "headers": {
+              "Location": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Rejected request. Typical statuses are 400, 401, 403, 404, 409, 412, 413, 415, 423 and 507. Authentication challenges may be bodyless.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/trash/{id}": {
+      "delete": {
+        "summary": "Permanently discard this subtree and release its logical quota",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Purged"
+          },
+          "default": {
+            "description": "Rejected request. Typical statuses are 400, 401, 403, 404, 409, 412, 413, 415, 423 and 507. Authentication challenges may be bodyless.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/uploads": {
+      "options": {
+        "summary": "Discover tus 1.0.0 capabilities",
+        "parameters": [],
+        "responses": {
+          "204": {
+            "description": "Supported operations",
+            "headers": {
+              "Tus-Version": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Tus-Extension": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Rejected request. Typical statuses are 400, 401, 403, 404, 409, 412, 413, 415, 423, 503 and 507. Storage failures return 503. Authentication challenges may be bodyless.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "summary": "Reserve storage for a fixed-length upload. Set either Destination or a base64 target in Upload-Metadata",
+        "parameters": [
+          {
+            "name": "Tus-Resumable",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "const": "1.0.0"
+            }
+          },
+          {
+            "name": "Upload-Length",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "Destination",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "Upload-Metadata",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "If",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "If-Match",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "If-None-Match",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "If-Unmodified-Since",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "201": {
+            "description": "Staging URL, expires in 24 hours",
+            "headers": {
+              "Tus-Resumable": {
+                "schema": {
+                  "const": "1.0.0"
+                }
+              },
+              "Upload-Expires": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Location": {
+                "schema": {
+                  "type": "string",
+                  "format": "uri"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Rejected request. Typical statuses are 400, 401, 403, 404, 409, 412, 413, 415, 423, 503 and 507. Storage failures return 503. Authentication challenges may be bodyless.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/uploads/{id}": {
+      "parameters": [
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "format": "uuid"
+          }
+        }
+      ],
+      "options": {
+        "summary": "Discover tus 1.0.0 capabilities",
+        "parameters": [],
+        "responses": {
+          "204": {
+            "description": "Supported operations",
+            "headers": {
+              "Tus-Version": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Tus-Extension": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Rejected request. Typical statuses are 400, 401, 403, 404, 409, 412, 413, 415, 423, 503 and 507. Storage failures return 503. Authentication challenges may be bodyless.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "head": {
+        "summary": "Read the last committed offset",
+        "parameters": [
+          {
+            "name": "Tus-Resumable",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "const": "1.0.0"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Durable position",
+            "headers": {
+              "Tus-Resumable": {
+                "schema": {
+                  "const": "1.0.0"
+                }
+              },
+              "Upload-Expires": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Upload-Offset": {
+                "schema": {
+                  "type": "integer",
+                  "format": "int64",
+                  "minimum": 0
+                }
+              },
+              "Upload-Length": {
+                "schema": {
+                  "type": "integer",
+                  "format": "int64",
+                  "minimum": 0
+                }
+              },
+              "Upload-Metadata": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Rejected request. Typical statuses are 400, 401, 403, 404, 409, 412, 413, 415, 423, 503 and 507. Storage failures return 503. Authentication challenges may be bodyless.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "patch": {
+        "summary": "Durably append one segment at the supplied offset",
+        "parameters": [
+          {
+            "name": "Tus-Resumable",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "const": "1.0.0"
+            }
+          },
+          {
+            "name": "Upload-Offset",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Segment committed",
+            "headers": {
+              "Tus-Resumable": {
+                "schema": {
+                  "const": "1.0.0"
+                }
+              },
+              "Upload-Expires": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Upload-Offset": {
+                "schema": {
+                  "type": "integer",
+                  "format": "int64",
+                  "minimum": 0
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Rejected request. Typical statuses are 400, 401, 403, 404, 409, 412, 413, 415, 423, 503 and 507. Storage failures return 503. Authentication challenges may be bodyless.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/offset+octet-stream": {
+              "schema": {
+                "type": "string",
+                "format": "binary"
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "summary": "Terminate staging and return the reservation",
+        "parameters": [
+          {
+            "name": "Tus-Resumable",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "const": "1.0.0"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Terminated",
+            "headers": {
+              "Tus-Resumable": {
+                "schema": {
+                  "const": "1.0.0"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Rejected request. Typical statuses are 400, 401, 403, 404, 409, 412, 413, 415, 423, 503 and 507. Storage failures return 503. Authentication challenges may be bodyless.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/uploads/{id}/publish": {
+      "post": {
+        "summary": "Publish complete bytes if the destination still matches its original state",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "If",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "If-Match",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "If-None-Match",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "If-Unmodified-Since",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "201": {
+            "description": "Created",
+            "headers": {
+              "ETag": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "204": {
+            "description": "Updated",
+            "headers": {
+              "ETag": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Rejected request. Typical statuses are 400, 401, 403, 404, 409, 412, 413, 415, 423, 503 and 507. Storage failures return 503. Authentication challenges may be bodyless.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/shares": {
+      "get": {
+        "operationId": "accessibleFolders",
+        "summary": "List active folder grants for this account",
+        "description": "Each href is a DAV mount. The server rechecks access on each request. The response is limited to 1000 mounts.",
+        "responses": {
+          "200": {
+            "description": "Visible folders",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "required": [
+                      "folder",
+                      "owner",
+                      "name",
+                      "writable",
+                      "href"
+                    ],
+                    "properties": {
+                      "folder": {
+                        "type": "string",
+                        "format": "uuid"
+                      },
+                      "owner": {
+                        "type": "string",
+                        "format": "uuid"
+                      },
+                      "name": {
+                        "type": "string"
+                      },
+                      "writable": {
+                        "type": "boolean"
+                      },
+                      "href": {
+                        "type": "string",
+                        "format": "uri"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid application credential"
+          },
+          "507": {
+            "description": "Too many visible shares"
+          }
+        }
+      }
+    }
+  }
+}

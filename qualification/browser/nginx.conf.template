@@ -1,0 +1,63 @@
+worker_processes 1;
+error_log /dev/null crit;
+pid /tmp/nginx.pid;
+events { worker_connections 256; }
+http {
+    limit_req_zone $binary_remote_addr zone=webdav_requests:2m rate=30r/s;
+    limit_conn_zone $binary_remote_addr zone=webdav_connections:1m;
+    access_log off;
+    server_tokens off;
+    gzip off;
+    client_body_temp_path /tmp/body;
+    proxy_temp_path /tmp/proxy;
+    fastcgi_temp_path /tmp/fastcgi;
+    uwsgi_temp_path /tmp/uwsgi;
+    scgi_temp_path /tmp/scgi;
+    server {
+        listen 127.0.0.1:@@PORT@@ ssl;
+        limit_req zone=webdav_requests burst=120 nodelay;
+        limit_req_status 429;
+        limit_conn webdav_connections 24;
+        limit_conn_status 429;
+        proxy_http_version 1.1;
+        proxy_hide_header Content-Security-Policy;
+        proxy_hide_header Referrer-Policy;
+        add_header Content-Security-Policy "default-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'" always;
+        add_header Referrer-Policy no-referrer always;
+        proxy_hide_header Strict-Transport-Security;
+        proxy_hide_header X-Content-Type-Options;
+        add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
+        add_header X-Content-Type-Options nosniff always;
+        server_name localhost;
+        ssl_certificate /tls/edge.crt;
+        ssl_certificate_key /tls/edge.key;
+        ssl_protocols TLSv1.2 TLSv1.3;
+        proxy_ssl_verify on;
+        proxy_ssl_server_name on;
+        proxy_ssl_name localhost;
+        proxy_ssl_trusted_certificate /tls/ca.pem;
+        proxy_request_buffering off;
+        proxy_buffering off;
+        proxy_set_header Connection "";
+        proxy_set_header Host localhost:@@PORT@@;
+        proxy_set_header Forwarded "";
+        proxy_set_header X-BusyStack-Client-IP $remote_addr;
+        proxy_set_header X-Forwarded-For "";
+        proxy_set_header X-Forwarded-Host "";
+        proxy_set_header X-Forwarded-Proto "";
+        proxy_set_header X-Forwarded-Prefix "";
+        location = /team { return 308 https://localhost:@@PORT@@/team/; }
+        # File clients configure the DAV root explicitly.
+        location = /.well-known/oauth-authorization-server/team {
+            proxy_pass https://127.0.0.1:@@BACKEND@@/team/.well-known/oauth-authorization-server;
+        }
+        location = /team/actuator { return 404; }
+        location ^~ /team/actuator/ { return 404; }
+        location /team/ {
+            client_max_body_size 0;
+            # No URI suffix. Preserve escapes, query and servlet context for Digest.
+            proxy_pass https://127.0.0.1:@@BACKEND@@;
+        }
+        location / { return 404; }
+    }
+}

@@ -1,0 +1,84 @@
+name: verify
+on: [push, pull_request]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  application:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@1af3b93b6815bc44a9784bd300feb67ff0d1eeb3
+        with:
+          persist-credentials: false
+      - name: Resolve the pinned common candidate in a clean Maven cache
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/stage-common.sh
+      - run: bash scripts/install-ci-jdk.sh
+      - name: Verify independent application and byte identity
+        run: |
+          docker info > /dev/null
+          bash scripts/verify-storage.sh
+          # Compare the actual executable with the isolated stage, including origin metadata.
+          common=org/busystack/dav-server-common/0.1.0
+          library=dav-server-common-0.1.0.jar
+          grep -Fx "$library>busystack-stage=" "$BUSYSTACK_DAV_CACHE/$common/_remote.repositories"
+          grep -Fx "dav-server-common-0.1.0.pom>busystack-stage=" "$BUSYSTACK_DAV_CACHE/$common/_remote.repositories"
+          unzip -p target/webdav-server-*.jar "BOOT-INF/lib/$library" | cmp - "$BUSYSTACK_DAV_STAGE/$common/$library"
+          python3 - <<'PYTHON'
+          from pathlib import Path
+          from xml.etree import ElementTree as ET
+          for suite in ('surefire', 'failsafe'):
+              reports = list(Path(f'target/{suite}-reports').glob('TEST-*.xml'))
+              results = [ET.parse(report).getroot() for report in reports]
+              count = sum(int(result.attrib['tests']) for result in results)
+              if not count or any(int(result.attrib[key]) for result in results
+                                  for key in ('failures', 'errors', 'skipped')):
+                  raise SystemExit(f'Incomplete {suite} verification')
+              print(f'{suite} passed {count} tests')
+          PYTHON
+          cd "$BUSYSTACK_DAV_CACHE"
+          sha256sum --check <<'EXPECTED'
+          fc5be2cdffc86e1eb6fc56019084c85a19b70b330e378cf302949fd421d4806a  org/busystack/dav-server-common/0.1.0/dav-server-common-0.1.0.jar
+          3afd8f29bff976a00bc9d429814308dfa0e5dcf5a6a07cc9b4c6f1bb21e0e3c1  org/busystack/dav-server-common/0.1.0/dav-server-common-0.1.0.pom
+          EXPECTED
+      - name: Package verified JAR and image
+        run: bash scripts/package.sh
+      - name: Verify every packaged library, runtime advisory and final container
+        run: |
+          checks="$BUSYSTACK_DAV_STAGE/checks"
+          (cd "$checks" && sha256sum -c SHA256SUMS)
+          python3 "$checks/packaged-inventory.py" target/webdav-server-*.jar
+          python3 "$checks/check-advisories.py" --sbom target/packaged.cdx.json
+          source target/distribution/image.env
+          python3 "$checks/check-container-advisories.py" --image "$BUSYSTACK_APPLICATION_IMAGE" --output target/container-os-advisories.json --cache-dir "$RUNNER_TEMP/trivy"
+      - name: Start the packaged bundle and restore into fresh volumes
+        run: bash scripts/verify-package.sh
+      - name: Verify retained S3 contents into a separate Garage instance and database
+        run: bash scripts/verify-storage.sh --verify-package
+      - name: Qualify the packaged application with trusted HTTPS and a virtual authenticator
+        run: bash scripts/verify-browser.sh direct
+      - name: Qualify the packaged service at the HTTPS origin root
+        run: bash scripts/verify-browser.sh root
+      - name: Qualify discovery and client access through nginx at the preserved HTTPS subpath
+        run: bash scripts/verify-browser.sh proxy
+      - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4
+        with:
+          name: candidate-${{ github.sha }}
+          path: target/candidate/
+          compression-level: 0
+          if-no-files-found: error
+      - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4
+        if: always()
+        with:
+          name: evidence
+          path: |
+            target/surefire-reports/
+            target/failsafe-reports/
+            target/*.cdx.json
+            target/runtime-inventory.json
+            target/osv-*.json
+            target/container-os-advisories*.json
+            target/classes/META-INF/sbom/
+          if-no-files-found: error

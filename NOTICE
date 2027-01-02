@@ -1,0 +1,6 @@
+BusyStack WebDAV Server
+https://github.com/busystack/webdav-server
+
+This library incorporates BusyStack CalDAV server code licensed under Apache 2.0.
+The identity contract includes adapted Spring Security and Spring Session JDBC
+schemas. See META-INF/licenses/spring-derived-schemas.txt for attribution.
