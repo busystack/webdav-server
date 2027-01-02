@@ -42,6 +42,20 @@ class GarageIT extends FileTreeIT {
         var remaining = backend.listMultipartUploads(b -> b.bucket("objects").prefix(path)).uploads();
         assertThat(remaining).noneMatch(upload -> interrupted.equals(upload.uploadId()))
             .anyMatch(upload -> active.equals(upload.uploadId()));
+
+        // An earlier CreateMultipartUpload reaches the provider after the
+        // successful exact-key sweep. The original writer never returns.
+        String delayed = backend.createMultipartUpload(b -> b.bucket("objects").key(path)).uploadId();
+        tree.cleanup();
+        assertThat(backend.listMultipartUploads(b -> b.bucket("objects").prefix(path)).uploads())
+            .anyMatch(upload -> delayed.equals(upload.uploadId()));
+        assertThat(jdbc.update("UPDATE public.file_retired_keys SET recheck_at=now() WHERE id=?",key)).isOne();
+        tree.cleanup();
+        assertThat(backend.listMultipartUploads(b -> b.bucket("objects").prefix(path)).uploads())
+            .noneMatch(upload -> delayed.equals(upload.uploadId()))
+            .anyMatch(upload -> active.equals(upload.uploadId()));
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM public.file_retired_keys WHERE id=?",
+            Integer.class,key)).isZero();
       } finally {
         backend.abortMultipartUpload(b -> b.bucket("objects").key(neighbor).uploadId(active));
       }

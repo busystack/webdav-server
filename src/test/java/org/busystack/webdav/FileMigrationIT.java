@@ -35,7 +35,7 @@ class FileMigrationIT {
     sql.update("INSERT INTO public.accounts(id,username,display_name) VALUES (?,'owner','Old owner')",account);
     sql.update("INSERT INTO public.file_nodes(id,owner_id,folder,name) VALUES (?,?,true,'')",root,account);
     String history = "SELECT version,checksum FROM webdav_migrations.flyway_schema_history "
-        + "WHERE version IS NOT NULL AND version NOT IN ('8','9','10','11') ORDER BY installed_rank";
+        + "WHERE version IS NOT NULL AND version NOT IN ('8','9','10','11','12') ORDER BY installed_rank";
     var checksums = sql.queryForList(history);
     assertThat(checksums).hasSize(7);
 
@@ -56,6 +56,10 @@ class FileMigrationIT {
     strategy.migrate(latest);
     assertThat(sql.queryForList(history)).isEqualTo(checksums);
     assertThat(sql.queryForObject("""
+        SELECT count(*) FROM webdav_migrations.flyway_schema_history WHERE version='12' AND success
+        """,Integer.class)).isEqualTo(1);
+    assertThat(sql.queryForObject("SELECT count(*) FROM public.file_retired_keys",Integer.class)).isZero();
+    assertThat(sql.queryForObject("""
         SELECT id FROM public.file_nodes WHERE owner_id=? AND born_at IS NULL
         """,UUID.class,account)).isEqualTo(root);
     var child = UUID.randomUUID();
@@ -67,7 +71,7 @@ class FileMigrationIT {
     latest.validate();
     assertThat(sql.queryForObject(read,java.sql.Timestamp.class,child).toInstant()).isEqualTo(created);
     assertThat(sql.queryForObject("""
-        SELECT count(*) FROM webdav_migrations.flyway_schema_history WHERE version IN ('8','9','10','11') AND success
-        """,Integer.class)).isEqualTo(4);
+        SELECT count(*) FROM webdav_migrations.flyway_schema_history WHERE version IN ('8','9','10','11','12') AND success
+        """,Integer.class)).isEqualTo(5);
   }
 }

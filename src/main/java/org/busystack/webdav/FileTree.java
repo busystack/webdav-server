@@ -378,11 +378,53 @@ class FileTree {
             String.class,key);
         if(marker.isEmpty())continue;
         blobs.remove(key);
-        db.update("DELETE FROM public.file_objects WHERE id=? AND state='CLEANUP' AND xmin::text=?",key,marker.getFirst());
+        // The first delete may race a delayed provider operation. Record a
+        // second pass atomically with retiring this precise cleanup generation.
+        db.update("""
+            WITH retired AS (
+              DELETE FROM public.file_objects WHERE id=? AND state='CLEANUP' AND xmin::text=? RETURNING id
+            )
+            INSERT INTO public.file_retired_keys(id,recheck_at)
+              SELECT id,clock_timestamp()+interval '48 hours' FROM retired
+            ON CONFLICT (id) DO UPDATE SET recheck_at=EXCLUDED.recheck_at
+            """,key,marker.getFirst());
       } catch(IOException|RuntimeException unavailable) {
         org.slf4j.LoggerFactory.getLogger(FileTree.class).warn("Pending staging cleanup will retry");
       }
     }
+    for(UUID key:db.queryForList("""
+        SELECT id FROM public.file_retired_keys WHERE recheck_at<=now() ORDER BY recheck_at LIMIT 100
+        """,UUID.class)){
+      try {
+        tx.executeWithoutResult(status->recheckRetiredKey(key));
+      } catch(RuntimeException unavailable) {
+        // A lost COMMIT response is safe. Back off only an outstanding, due
+        // marker. An independently renewed marker must keep its full window.
+        db.update("""
+            UPDATE public.file_retired_keys SET recheck_at=now()+interval '15 minutes'
+            WHERE id=? AND recheck_at<=now()
+            """,key);
+        org.slf4j.LoggerFactory.getLogger(FileTree.class).warn("Retired object cleanup will retry");
+      }
+    }
+  }
+
+  private void recheckRetiredKey(UUID key){
+    // Serialize one retired UUID only. No account, tree or quota lock is held
+    // across storage I/O. A second process skips an in-flight recheck.
+    if(db.queryForList("""
+        SELECT id FROM public.file_retired_keys WHERE id=? AND recheck_at<=now() FOR UPDATE SKIP LOCKED
+        """,UUID.class,key).isEmpty())return;
+    // A registration protects every version, trash item, active upload and
+    // download. Check in a fresh snapshot after obtaining the retirement lock.
+    if(!db.queryForObject("""
+        SELECT EXISTS(SELECT FROM public.file_objects WHERE id=?)
+            OR EXISTS(SELECT FROM public.file_segments WHERE object_id=?)
+        """,Boolean.class,key,key)){
+      try{blobs.remove(key);}
+      catch(IOException unavailable){throw new UncheckedIOException(unavailable);}
+    }
+    db.update("DELETE FROM public.file_retired_keys WHERE id=?",key);
   }
 
   // A stream pins its immutable key across processes. Reuse the download lease

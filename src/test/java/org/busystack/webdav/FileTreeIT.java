@@ -8,6 +8,7 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.Base64;
 import java.util.List;
 import java.util.UUID;
@@ -1338,6 +1339,92 @@ class FileTreeIT {
       assertThatThrownBy(()->{try(var input=storage.open(key)){input.read();}}).isInstanceOfAny(
           java.nio.file.NoSuchFileException.class,software.amazon.awssdk.services.s3.model.NoSuchKeyException.class);
     }
+  }
+
+  @Test
+  void delayedProviderWriteAfterSuccessfulDeleteGetsOneDurableRecheck()throws Exception{
+    var key=UUID.randomUUID();
+    jdbc.update("""
+        INSERT INTO public.file_objects(id,owner_id,bytes,state,deadline)
+        VALUES (?,?,0,'CLEANUP',now()-interval '1 minute')
+        """,key,alice);
+    service.cleanup();
+    assertThat(jdbc.queryForObject("""
+        SELECT recheck_at BETWEEN now()+interval '47 hours' AND now()+interval '48 hours'
+        FROM public.file_retired_keys WHERE id=?
+        """,Boolean.class,key)).isTrue();
+    assertThatThrownBy(()->jdbc.update("""
+        INSERT INTO public.file_objects(id,owner_id,bytes,state,deadline)
+        VALUES (?,?,0,'STAGING',now()+interval '1 day')
+        """,key,alice)).isInstanceOf(org.springframework.dao.DuplicateKeyException.class);
+
+    // A provider accepts an earlier empty PUT after the writer is gone and
+    // the first DELETE has already succeeded. No process remains to requeue it.
+    storage.write(key,java.io.InputStream.nullInputStream(),0);
+    service.cleanup();
+    try(var bytes=storage.open(key)){assertThat(bytes.read()).isEqualTo(-1);}
+
+    // After the second physical removal, roll back the database acknowledgement.
+    // Only this disposable test key can trip the trigger.
+    jdbc.execute("""
+        CREATE FUNCTION public.fail_delete_receipt() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+          RAISE EXCEPTION 'lost delete acknowledgement';
+        END $$
+        """);
+    try{
+      jdbc.execute("""
+          CREATE TRIGGER fail_receipt BEFORE DELETE ON public.file_retired_keys
+          FOR EACH ROW WHEN (OLD.id='%s'::uuid) EXECUTE FUNCTION public.fail_delete_receipt()
+          """.formatted(key));
+      assertThat(jdbc.update("UPDATE public.file_retired_keys SET recheck_at=now() WHERE id=?",key)).isOne();
+      service.cleanup();
+      assertThat(jdbc.queryForObject("""
+          SELECT recheck_at BETWEEN now()+interval '14 minutes' AND now()+interval '15 minutes'
+          FROM public.file_retired_keys WHERE id=?
+          """,Boolean.class,key)).isTrue();
+      assertThatThrownBy(()->{try(var input=storage.open(key)){input.read();}}).isInstanceOfAny(
+          java.nio.file.NoSuchFileException.class,software.amazon.awssdk.services.s3.model.NoSuchKeyException.class);
+    }finally{
+      jdbc.execute("DROP FUNCTION public.fail_delete_receipt() CASCADE");
+    }
+    jdbc.update("UPDATE public.file_retired_keys SET recheck_at=now() WHERE id=?",key);
+    service.cleanup();
+    assertThat(jdbc.queryForObject("SELECT count(*) FROM public.file_retired_keys WHERE id=?",
+        Integer.class,key)).isZero();
+  }
+
+  @Test
+  void staleRechecksCannotRemoveHistoryPublishedBytesOrInProgressSegments()throws Exception{
+    assertThat(sendAs("PUT","/retained","old",aliceAuth).statusCode()).isEqualTo(201);
+    assertThat(sendAs("PUT","/retained","current",aliceAuth).statusCode()).isEqualTo(204);
+    assertThat(sendAs("PUT","/discard","trash",aliceAuth).statusCode()).isEqualTo(201);
+    assertThat(sendAs("DELETE","/discard","",aliceAuth).statusCode()).isEqualTo(204);
+    var id=upload("incoming",7);
+    assertThat(api("PATCH",id,"segment","Upload-Offset","0").statusCode()).isEqualTo(204);
+    var keys=jdbc.queryForList("""
+        SELECT id FROM public.file_objects WHERE owner_id=? AND
+          (state='PUBLISHED' OR id IN (SELECT object_id FROM public.file_segments))
+        """,UUID.class,alice);
+    assertThat(keys).hasSize(4);
+    // Model a stale restore marker overlapping each registration, including
+    // the upload's reservation and the separate segment object.
+    assertThat(jdbc.update("""
+        INSERT INTO public.file_retired_keys(id,recheck_at)
+          SELECT id,now() FROM public.file_objects WHERE owner_id=?
+        """,alice)).isEqualTo(5);
+    service.cleanup();
+    var observed=new ArrayList<String>();
+    for(var key:keys){
+      try(var input=storage.open(key)){observed.add(new String(input.readAllBytes(),StandardCharsets.UTF_8));}
+    }
+    assertThat(observed).containsExactlyInAnyOrder("old","current","trash","segment");
+    assertThat(jdbc.queryForObject("""
+        SELECT count(*) FROM public.file_retired_keys r JOIN public.file_objects b USING(id) WHERE b.owner_id=?
+        """,Integer.class,alice)).isZero();
+    assertThat(api("POST",id+"/publish","").statusCode()).isEqualTo(201);
+    assertThat(sendAs("GET","/incoming","",aliceAuth).body()).isEqualTo("segment");
+    assertThat(sendAs("GET","/retained","",aliceAuth).body()).isEqualTo("current");
   }
 
   @Test

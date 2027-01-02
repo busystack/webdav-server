@@ -70,7 +70,7 @@ BEGIN
   IF NOT EXISTS (SELECT 1 FROM dav_common_migrations.flyway_schema_history WHERE version='1' AND success)
      OR (SELECT count(DISTINCT version) FROM webdav_migrations.flyway_schema_history WHERE version IN ('1','2','3','4','5','6','7','8') AND success)<>8
      OR EXISTS (SELECT 1 FROM dav_common_migrations.flyway_schema_history WHERE NOT success OR version <> '1')
-     OR EXISTS (SELECT 1 FROM webdav_migrations.flyway_schema_history WHERE NOT success OR version NOT IN ('1','2','3','4','5','6','7','8','9','10','11')) THEN
+     OR EXISTS (SELECT 1 FROM webdav_migrations.flyway_schema_history WHERE NOT success OR version NOT IN ('1','2','3','4','5','6','7','8','9','10','11','12')) THEN
     RAISE EXCEPTION 'Unsupported migration history. Keep the application stopped.';
   END IF;
   IF EXISTS (
@@ -101,6 +101,11 @@ BEGIN
     WHERE q.used IS DISTINCT FROM COALESCE(totals.retained,0)
   ) THEN
     RAISE EXCEPTION 'Restored quota does not match retained versions';
+  END IF;
+  -- These deadlines belong to the source store. A verified empty restore
+  -- volume or bucket never inherits delayed deletes for the old destination.
+  IF to_regclass('public.file_retired_keys') IS NOT NULL THEN
+    DELETE FROM public.file_retired_keys;
   END IF;
   DELETE FROM public.file_downloads;
   DELETE FROM public.file_pages;

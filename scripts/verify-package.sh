@@ -120,6 +120,7 @@ UPDATE public.file_nodes SET current_version='00000000-0000-4000-8000-0000000000
 INSERT INTO public.file_objects(id,owner_id,bytes,state,deadline)
   SELECT gen_random_uuid(),id,256,'STAGING',now()+interval '1 day' FROM public.accounts;
 UPDATE public.file_quota SET used=9,reserved=256;
+INSERT INTO public.file_retired_keys(id,recheck_at) VALUES (gen_random_uuid(),now()+interval '48 hours');
 INSERT INTO public.file_checkpoints(owner_id,folder_id,revision)
   SELECT owner_id,id,revision FROM public.file_nodes WHERE folder;
 INSERT INTO public.sharing_groups(id,name,created_by) SELECT gen_random_uuid(),'Readers',id FROM public.accounts;
@@ -184,6 +185,7 @@ test "$(sql -c "SELECT count(*) FROM public.file_nodes WHERE name='trashed' AND 
 test "$(sql -c "SELECT count(*) FROM public.file_quota WHERE used=9 AND reserved=0")" = 1
 test "$(sql -c "SELECT count(*) FROM public.file_objects WHERE state='STAGING'")" = 0
 test "$(sql -c 'SELECT count(*) FROM public.file_checkpoints')" = 0
+test "$(sql -c 'SELECT count(*) FROM public.file_retired_keys')" = 0
 test "$(sql -c 'SELECT count(*) FROM public.file_grants WHERE NOT writable')" = 1
 test "$(sql -c "SELECT convert_from(dead,'UTF8') FROM public.file_nodes WHERE name='sample'")" = '<prop xmlns="DAV:"><value xmlns="urn:restore">unchanged</value></prop>'
 test "$(sql -c "SELECT current_version FROM public.file_nodes WHERE name='sample'")" = 00000000-0000-4000-8000-000000000005

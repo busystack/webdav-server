@@ -405,6 +405,51 @@ the result. A lease from a crashed worker can delay collection for up to
 new cleanup request received during a slow deletion.
 Keep additional capacity for staged segments and the assembled object.
 
+### Delayed storage operations
+
+Migration V12 adds `public.file_retired_keys`. The collector removes an
+unreferenced object, then atomically replaces the matching cleanup record
+with its UUID and a recheck time 48 hours in the future. This holds no
+content, account identifier or quota charge. A second worker cannot register
+a new upload under that key during the wait. When due, the collector locks
+only that retirement record, looks again for registrations and segment
+references, then removes the exact key and any matching multipart IDs only
+if it remains unreferenced. A successful check retires the record. A failed
+check remains queued with a fifteen-minute retry delay. Restarting a server
+preserves this queue. A database restore into new verified storage clears
+the old destination's queue before commit.
+
+Size the queue for two days of retired keys plus any backlog. Check the
+oldest overdue entry after an outage. Resolve recurring storage errors if
+the age keeps rising. Each collector cycle processes up to 50 initial
+removals and 100 due rechecks. Use synchronized clocks and configure client,
+proxy and provider operation lifetimes so that a disconnected writer's
+pending operation settles within 24 hours. The additional day accommodates
+retries and clock differences. This bound concerns a pending storage
+operation after disconnection. An active upload has its own renewable lease.
+
+If a provider may exceed that window, a suspended writer may have resumed
+after its lease or an older installation may have left untracked keys,
+perform this inventory before returning the installation to service.
+
+1. Stop every application and cleanup worker, fence suspended hosts and
+   confirm with the storage operator that pending requests have drained.
+   Keep a recoverable database and content snapshot.
+2. Export IDs and states from `public.file_objects`, every non-null
+   `public.file_versions.object_id` including retained and trashed versions,
+   `public.file_segments.object_id`, `public.file_downloads.object_id` and
+   `public.file_retired_keys.id`. Preserve any matching storage entry.
+3. Compare a complete paginated provider inventory of object keys and
+   multipart uploads under `objects/` or the private filesystem's UUID
+   files and partial files. Verify that published content matches its
+   database length and SHA-256 before serving. Recover missing or changed
+   content from a known good snapshot.
+4. Investigate every unmatched entry against writer and provider records.
+   Repeat the inventory after the maximum possible delivery delay. Reclaim
+   only independently confirmed abandoned UUIDs and exact multipart IDs
+   through the operator's storage procedures. Preserve unknown entries
+   until ownership and recovery needs are established.
+
 ## Search and synchronization
 
 Use SEARCH on the service root or another readable resource. OPTIONS returns
