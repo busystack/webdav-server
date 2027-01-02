@@ -79,9 +79,7 @@ class FileTree {
     var roots=access.anchor()==null?db.query(SELECT+" n.owner_id=? AND n.parent_id IS NULL",this::row,owner):
         db.query(SELECT+" n.owner_id=? AND n.id=?",this::row,owner,access.anchor());
     if(roots.isEmpty())throw new DavException(404,null);
-    var result=lookup(roots.getFirst(),parts).node();
-    if(result==null)throw new DavException(404,null);
-    return result;
+    return existing(roots.getFirst(),parts).node();
   }
 
   String href(List<String> path,boolean folder) {
@@ -151,6 +149,16 @@ class FileTree {
     return new Target(parent,current,path.isEmpty()?"":path.getLast());
   }
 
+  private Target existing(Node root,List<String> path) {
+    try{
+      var target=lookup(root,path);
+      if(target.node()!=null)return target;
+    }catch(DavException missing){
+      if(missing.status()!=409)throw missing;
+    }
+    throw new DavException(404,null);
+  }
+
   Quota quota(UUID owner) {
     return db.queryForObject("SELECT used,reserved,quota FROM public.file_quota WHERE owner_id=?",
         (rs,row)->new Quota(rs.getLong(1),rs.getLong(2),rs.getLong(3)),owner);
@@ -177,6 +185,11 @@ class FileTree {
   }
 
   private Set<String> evaluate(Node root,List<String> path,HttpServletRequest r,Node node,boolean mutation) {
+    return evaluate(root,path,r,node,mutation,false);
+  }
+
+  private Set<String> evaluate(Node root,List<String> path,HttpServletRequest r,Node node,
+      boolean mutation,boolean refresh){
     var inputs=Collections.list(r.getHeaders("If"));
     Set<String> tokens=Set.of();
     if(!inputs.isEmpty()){
@@ -194,7 +207,7 @@ class FileTree {
         locks(item).forEach(lock->states.add(lock.uri()));
         if(item.folder())states.add(checkpoint(item.id(),item.revision()));
         return new DavIf.ResourceState(item.etag(),states);
-      }))throw new DavException(412,null);
+      }))throw new DavException(412,refresh?d("lock-token-matches-request-uri"):null);
       tokens=condition.submittedTokens();
     }
     if(mutation)HttpConditions.write(r).check(node==null?null:node.etag(),node!=null,node==null?null:node.modified());
@@ -416,17 +429,16 @@ class FileTree {
 
   <T> T inspect(UUID owner,List<String> path,HttpServletRequest r,java.util.function.Function<Node,T> read) {
     return tx.execute(status->{
-      var root=root(owner);var item=lookup(root,path).node();
-      if(item==null)throw new DavException(404,null);
-      evaluate(root,path,r,item,false);
+      var root=root(owner);var item=existing(root,path).node();
+      evaluate(root,path,r,item,!Set.of("GET","HEAD").contains(r.getMethod()));
       return read.apply(item);
     });
   }
 
   void acl(UUID owner,List<String> path,HttpServletRequest request,org.w3c.dom.Element acl) {
     tx.executeWithoutResult(status->{
-      var root=root(owner);var node=lookup(root,path).node();
-      if(node==null)throw new DavException(404,null);
+      var root=root(owner);var node=existing(root,path).node();
+      if(!node.folder())throw new DavException(405,null);
       requireTokens(node,evaluate(root,path,request,node,true));
       access.replace(owner,node,acl);
     });
@@ -434,9 +446,8 @@ class FileTree {
 
   byte[] patch(UUID owner,List<String> path,HttpServletRequest r,PropertyUpdate updates){
     return tx.execute(status->{
-      var root=root(owner);var target=lookup(root,path);
+      var root=root(owner);var target=existing(root,path);
       var node=target.node();
-      if(node==null)throw new DavException(404,null);
       requireTokens(node,evaluate(root,path,r,node,true));
       if(updates.accepted()){
         var values=updates.apply(PropertyUpdate.decode(node.dead()));
@@ -468,9 +479,8 @@ class FileTree {
 
   void delete(UUID owner,List<String> path,HttpServletRequest r){
     tx.executeWithoutResult(status->{
-      var root=root(owner);var target=lookup(root,path);
+      var root=root(owner);var target=existing(root,path);
       var node=target.node();
-      if(node==null)throw new DavException(404,null);
       if(target.parent()==null)throw new DavException(403,null);
       if(node.folder()&&r.getHeader("Depth")!=null
           &&!Collections.list(r.getHeaders("Depth")).equals(List.of("infinity")))throw new DavException(400,null);
@@ -535,9 +545,8 @@ class FileTree {
     if(prefix(source,dest)||prefix(dest,source))throw new DavException(403,null);
     return tx.execute(status->{
       var root=root(owner);
-      var from=lookup(root,source);
+      var from=existing(root,source);
       var node=from.node();
-      if(node==null)throw new DavException(404,null);
       var target=lookup(root,dest);
       // A slash can identify an existing collection being replaced by a file.
       if(!node.folder() && r.getHeader("Destination").endsWith("/") && target.node()==null)
@@ -667,27 +676,31 @@ class FileTree {
 
   private Lock applyLock(UUID owner,List<String> path,HttpServletRequest r,byte[] body,boolean created,int lifetime){
       var root=root(owner);var target=lookup(root,path);var node=target.node();
-      var tokens=created?Set.<String>of():evaluate(root,path,r,node,true);
+      var tokens=created?Set.<String>of():evaluate(root,path,r,node,true,body.length==0);
       db.update("DELETE FROM public.file_locks WHERE expires_at<=now()");
       if(body.length==0){
-        if(node==null||tokens.size()!=1)throw new DavException(412,null);
+        if(node==null||tokens.size()!=1)throw new DavException(412,d("lock-token-matches-request-uri"));
         // RFC 4918 §9.10.2 accepts any URI within the lock's scope.
         var lock=locks(node).stream().filter(l->tokens.contains(l.uri()))
-            .findFirst().orElseThrow(()->new DavException(412,null));
+            .findFirst().orElseThrow(()->new DavException(412,d("lock-token-matches-request-uri")));
         if(!lock.holder().equals(access.user(owner)))throw new DavException(403,null);
         if(db.update("""
             UPDATE public.file_locks SET expires_at=clock_timestamp()+make_interval(secs=>?)
             WHERE token=? AND holder=? AND expires_at>clock_timestamp()
-            """,lifetime,lock.token(),access.user(owner))!=1)throw new DavException(412,null);
+            """,lifetime,lock.token(),access.user(owner))!=1)throw new DavException(412,d("lock-token-matches-request-uri"));
         return locks(node).stream().filter(l->l.token().equals(lock.token())).findFirst()
-            .orElseThrow(()->new DavException(412,null));
+            .orElseThrow(()->new DavException(412,d("lock-token-matches-request-uri")));
       }
-      var info=parse(body);
+      var info=parse(body,r.getContentType());
       if(!is(info,DAV,"lockinfo"))throw new DavException(400,null);
-      required(required(info,DAV,"locktype"),DAV,"write");
+      var type=required(info,DAV,"locktype");
+      var write=required(type,DAV,"write");
       var scope=required(info,DAV,"lockscope");
-      boolean shared=child(scope,DAV,"shared")!=null;
-      if(shared==(child(scope,DAV,"exclusive")!=null))throw new DavException(400,null);
+      var choices=children(scope,DAV,"exclusive","shared");
+      if(choices.size()!=1)throw new DavException(400,null);
+      for(var command:List.of(info,type,write,scope,choices.getFirst()))
+        if(!scalarText(command).isBlank())throw new DavException(400,null);
+      boolean shared=is(choices.getFirst(),DAV,"shared");
       var holder=child(info,DAV,"owner");
       String depth=r.getHeader("Depth");
       if(depth!=null&&!depth.equals("0")&&!depth.equals("infinity"))throw new DavException(400,null);
@@ -723,7 +736,6 @@ class FileTree {
       try{
         if(!URI.create(header.substring(1,header.length()-1)).isAbsolute())throw new DavException(400,null);
       }catch(IllegalArgumentException malformed){throw new DavException(400,null);}
-      evaluate(root,path,r,node,true);
       var lock=locks(node).stream().filter(l->header.equals("<"+l.uri()+">")).findFirst()
           .orElseThrow(()->new DavException(409,d("lock-token-matches-request-uri")));
       // The protected owner ACE includes DAV:unlock. A recipient may only
@@ -731,6 +743,7 @@ class FileTree {
       UUID actor=access.user(owner);
       if(!actor.equals(owner)&&!actor.equals(lock.holder()))
         throw DavAcl.denied(href(path,node.folder()),"unlock");
+      evaluate(root,path,r,node,true);
       if(db.update("DELETE FROM public.file_locks WHERE token=? AND expires_at>clock_timestamp()",lock.token())!=1)
         throw new DavException(409,d("lock-token-matches-request-uri"));
     });

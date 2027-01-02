@@ -479,6 +479,63 @@ class FileTreeIT {
     return http.send(builder.build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
   }
   @Test
+  void unhandledBodiesNeverMutateTheNamespaceAndAuthorizationPrecedesConditions()throws Exception{
+    assertThat(sendAs("MKCOL","/docs/","",aliceAuth).statusCode()).isEqualTo(201);
+    assertThat(sendAs("PUT","/docs/item","old",aliceAuth).statusCode()).isEqualTo(201);
+    var mount=grantFolder("docs",false);
+    for(var method:List.of("GET","HEAD","OPTIONS","COPY","MOVE","DELETE","UNLOCK")){
+      assertThat(sendAs(method,"/docs/item","unexpected",aliceAuth,"Destination","/team/dav/copy")
+          .statusCode()).as(method).isEqualTo(415);
+      var chunk=request("/docs/item",aliceAuth).method(method,HttpRequest.BodyPublishers.ofInputStream(
+          ()->new java.io.ByteArrayInputStream(new byte[]{42}))).header("Destination","/team/dav/copy").build();
+      assertThat(http.send(chunk,HttpResponse.BodyHandlers.discarding()).statusCode()).as("streamed "+method)
+          .isEqualTo(415);
+    }
+    for(var method:List.of("DELETE","PUT","LOCK","PROPPATCH","ACL")){
+      var result=shared(method,mount+"item","","If-Match","\"stale\"","If","(<DAV:no-lock>)");
+      assertThat(result.statusCode()).as(method).isEqualTo(403);
+      assertThat(result.body()).contains("need-privileges");
+    }
+    assertThat(sendAs("GET","/docs/item","",aliceAuth).body()).isEqualTo("old");
+    assertThat(sendAs("GET","/copy","",aliceAuth).statusCode()).isEqualTo(404);
+    assertThat(sendAs("DELETE","/docs/","",aliceAuth).statusCode()).isEqualTo(204);
+    for(var method:List.of("GET","HEAD","DELETE","PROPFIND"))
+      assertThat(sendAs(method,"/docs/item","",aliceAuth,"Depth","0","If-Match","\"gone\"")
+          .statusCode()).as(method).isEqualTo(404);
+    assertThat(sendAs("PUT","/docs/item","ignored",aliceAuth).statusCode()).isEqualTo(409);
+    assertThat(shared("GET",mount+"item","","If","(<DAV:no-lock>)").statusCode()).isEqualTo(404);
+  }
+
+  @Test
+  void typedXmlRequestsRejectMixedProtocolTextAndHonorCharsetAndExtensions()throws Exception{
+    var path="/typed";
+    assertThat(sendAs("PUT",path,"abc",aliceAuth).statusCode()).isEqualTo(201);
+    for(String bad:List.of("text<allprop/>","<prop>text<getetag/></prop>",
+        "<allprop>text</allprop>","<propname>text</propname>",
+        "<allprop/><include><owner>value</owner></include>")){
+      var body="<propfind xmlns='DAV:'>"+bad+"</propfind>";
+      assertThat(sendAs("PROPFIND",path,body,aliceAuth,"Depth","0").statusCode()).as(bad).isEqualTo(400);
+    }
+    var patch="<propertyupdate xmlns='DAV:'><set><prop><displayname>été</displayname></prop></set></propertyupdate>";
+    var encoded=request(path,aliceAuth).header("Content-Type","application/xml;charset=ISO-8859-1")
+        .method("PROPPATCH",HttpRequest.BodyPublishers.ofString(patch,StandardCharsets.ISO_8859_1)).build();
+    assertThat(http.send(encoded,HttpResponse.BodyHandlers.ofString()).statusCode()).isEqualTo(207);
+    assertThat(sendAs("PROPFIND",path,"",aliceAuth,"Depth","0").body()).contains("été");
+    for(String method:List.of("PROPPATCH","PROPFIND","LOCK","ACL","REPORT"))
+      assertThat(sendAs(method,path,patch,aliceAuth,"Depth","0","Content-Type","text/plain")
+          .statusCode()).as(method).isEqualTo(415);
+    for(String part:List.of("<lockinfo xmlns='DAV:'>","<lockscope>","<locktype>"))
+      assertThat(sendAs("LOCK",path,LOCK_INFO.replace(part,part+"text"),aliceAuth)
+          .statusCode()).as(part).isEqualTo(400);
+    String extension="<ignored xmlns='urn:ext'><shared xmlns='DAV:'/></ignored>";
+    var grant=sendAs("LOCK",path,LOCK_INFO.replace("<exclusive/>",extension+"<exclusive/>"),aliceAuth);
+    assertThat(grant.statusCode()).isEqualTo(200);
+    var refresh=sendAs("LOCK",path,"",aliceAuth,"If","(<urn:uuid:"+UUID.randomUUID()+">)");
+    assertThat(refresh.statusCode()).isEqualTo(412);
+    assertThat(refresh.body()).contains("lock-token-matches-request-uri");
+  }
+
+  @Test
   void streamConditionLockAndRetainedQuota() throws Exception {
     String folder="/documents/", file=folder+"a%20file";
     assertThat(sendAs("MKCOL",folder,"",aliceAuth).statusCode()).isEqualTo(201);

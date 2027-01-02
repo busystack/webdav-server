@@ -37,15 +37,16 @@ class FilesController {
       var id=directory.target(request.getRequestURI());
       var depths=Collections.list(request.getHeaders("Depth"));
       if(request.getMethod().equals("OPTIONS")){
+        requireEmpty(request);
         response.setHeader("Allow","OPTIONS, PROPFIND, REPORT");
         response.setHeader("DAV","access-control");
         return;
       }
-      byte[] body=request.getInputStream().readNBytes(MAX_REQUEST+1);
+      byte[] body=xmlBody(request);
       if(request.getMethod().equals("PROPFIND")){
         if(depths.size()!=1||!Set.of("0","1").contains(depths.getFirst()))
           throw new DavException(403,d("propfind-finite-depth"));
-        var selection=propfind(body);
+        var selection=propfind(body,request.getContentType());
         var root=add(document(),d("multistatus"));
         directory.describe(root,id,selection,ExpandProperty.depth(depths));
         xml(response,207,bytes(root.getOwnerDocument()));
@@ -55,7 +56,7 @@ class FilesController {
         response.setHeader("Allow","OPTIONS, PROPFIND, REPORT");
         throw new DavException(405,null);
       }
-      var result=directory.report(parse(body),depths,true,id,Set.of(id==null?actor:id),
+      var result=directory.report(parse(body,request.getContentType()),depths,true,id,Set.of(id==null?actor:id),
           (parent,href,props)->resolveReference(parent,actor,directory,href,props));
       xml(response,result.status(),bytes(result.body().getOwnerDocument()));
     }catch(DavException failure){
@@ -68,17 +69,35 @@ class FilesController {
     }
   }
 
-  private static Element propfind(byte[] body){
+  private static void requireEmpty(HttpServletRequest request)throws IOException{
+    // Reading a byte also covers HTTP/2 and chunked requests of unknown length.
+    if(request.getContentLengthLong()>0||request.getInputStream().read()!=-1)
+      throw new DavException(415,null);
+  }
+
+  private static byte[] xmlBody(HttpServletRequest request)throws IOException{
+    var bytes=request.getInputStream().readNBytes(MAX_REQUEST+1);
+    var type=request.getContentType();
+    if(bytes.length>0&&type!=null&&!Set.of("text/xml","application/xml").contains(
+        type.split(";",2)[0].trim().toLowerCase(Locale.ROOT)))throw new DavException(415,null);
+    return bytes;
+  }
+
+  private static Element propfind(byte[] body,String contentType){
     if(body.length==0)return null;
-    var request=parse(body);
+    var request=parse(body,contentType);
     // RFC 4918 §§14.20, 17 and Appendix A.3. The selector is exclusive.
     // Its optional include may precede or follow allprop.
     if(!is(request,DAV,"propfind")||children(request,DAV,"allprop","propname","prop").size()!=1
         ||child(request,DAV,"include")!=null&&child(request,DAV,"allprop")==null)
       throw new DavException(400,null);
-    var prop=child(request,DAV,"prop");
-    if(prop!=null&&children(prop).stream().anyMatch(item->!scalarText(item).isBlank()))
-      throw new DavException(400,null);
+    if(!scalarText(request).isBlank())throw new DavException(400,null);
+    for(var command:children(request,DAV,"allprop","propname","prop","include")){
+      if(!scalarText(command).isBlank())throw new DavException(400,null);
+      if((is(command,DAV,"prop")||is(command,DAV,"include"))
+          &&children(command).stream().anyMatch(item->!scalarText(item).isBlank()))
+        throw new DavException(400,null);
+    }
     return request;
   }
 
@@ -133,6 +152,9 @@ class FilesController {
       return;
     }
     try{
+      access.admit();
+      if(Set.of("GET","HEAD","OPTIONS","COPY","MOVE","DELETE","UNLOCK").contains(request.getMethod()))
+        requireEmpty(request);
       switch(request.getMethod()){
         case "OPTIONS" -> {
           var supported=tree.capabilities(owner,path);
@@ -143,14 +165,11 @@ class FilesController {
         }
         case "SEARCH" -> {
           response.setHeader("Cache-Control","no-store");
-          String type=request.getContentType();
-          if(type!=null&&!Set.of("text/xml","application/xml").contains(
-              type.split(";",2)[0].trim().toLowerCase(java.util.Locale.ROOT))) throw new DavException(415,null);
-          var input=parse(request.getInputStream().readNBytes(MAX_REQUEST+1));
+          var input=parse(xmlBody(request),request.getContentType());
           xml(response,207,tree.search(owner,path,request,input,(root,item,parts,props,quota)->properties(owner,root,item,parts,props,quota)));
         }
         case "MKCOL" -> {
-          byte[] body=request.getInputStream().readNBytes(MAX_REQUEST+1);
+          byte[] body=xmlBody(request);
           var mkcol=ExtendedMkcol.read(body,request.getContentType(),Set.of(d("collection")),
               key->DAV.equals(key.getNamespaceURI())&&!key.equals(d("displayname")));
           if(mkcol.failure()!=null){
@@ -175,7 +194,7 @@ class FilesController {
           tree.delete(owner,path,request);response.setStatus(204);
         }
         case "LOCK" -> {
-          byte[] body=request.getInputStream().readNBytes(MAX_REQUEST+1);
+          byte[] body=xmlBody(request);
           var result=tree.lock(owner,path,request,body);
           var lock=result.value();
           var root=add(document(),d("prop"));
@@ -191,18 +210,18 @@ class FilesController {
         }
         case "UNLOCK" -> {tree.unlock(owner,path,request);response.setStatus(204);}
         case "ACL" -> {
-          var acl=parse(request.getInputStream().readNBytes(MAX_REQUEST+1));
+          var acl=parse(xmlBody(request),request.getContentType());
           tree.acl(owner,path,request,acl);
           response.setStatus(200);
         }
         case "PROPPATCH" -> {
-          var body=parse(request.getInputStream().readNBytes(MAX_REQUEST+1));
+          var body=parse(xmlBody(request),request.getContentType());
           var edits=PropertyUpdate.parseRequest(body,
               key->DAV.equals(key.getNamespaceURI())&&!key.equals(d("displayname")));
           xml(response,207,tree.patch(owner,path,request,edits));
         }
         case "REPORT" -> {
-          var report=parse(request.getInputStream().readNBytes(MAX_REQUEST+1));
+          var report=parse(xmlBody(request),request.getContentType());
           var depths=Collections.list(request.getHeaders("Depth"));
           if(PrincipalDirectory.handles(report)||is(report,DAV,"expand-property")){
             var result=tree.inspect(owner,path,request,node->{
@@ -253,8 +272,8 @@ class FilesController {
           xml(response,207,data);
         }
         case "PROPFIND" -> {
-          byte[] body=request.getInputStream().readNBytes(MAX_REQUEST+1);
-          Element selection=propfind(body);
+          byte[] body=xmlBody(request);
+          Element selection=propfind(body,request.getContentType());
           if(Collections.list(request.getHeaders("Depth")).size()>1)throw new DavException(400,null);
           String depth=request.getHeader("Depth");
           if(!"0".equals(depth)&&!"1".equals(depth))throw new DavException(403,d("propfind-finite-depth"));

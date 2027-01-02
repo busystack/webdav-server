@@ -58,7 +58,10 @@ class FileAccess {
     String value=uri.substring(prefix.length()).split("/",2)[0];
     try{anchor=UUID.fromString(value);}catch(IllegalArgumentException malformed){throw new DavException(404,null);}
     if(!value.equals(anchor.toString()))throw new DavException(404,null);
-    var owners=db.query(SHARES+" AND n.id=?",(rs,n)->rs.getObject(2,UUID.class),actor,actor,anchor);
+    var owners=db.query(SHARES+" AND n.id=?",(rs,n)->{
+      writable=rs.getBoolean(4);
+      return rs.getObject(2,UUID.class);
+    },actor,actor,anchor);
     if(owners.isEmpty())throw new DavException(404,null);
     return owners.getFirst();
   }
@@ -92,6 +95,13 @@ class FileAccess {
     anchorDepth=parts.size();
     anchorLength=URI.create(deployment.davRoot()).getRawPath().length()+
         parts.stream().mapToInt(segment->DavUris.encode(segment).length()+1).sum();
+    admit();
+  }
+
+  // Reject unauthorized writes before parsing request conditions or bodies.
+  // The authoritative transaction repeats this check under both account locks.
+  void admit(){
+    if(anchor==null)return;
     if(request.getMethod().equals("ACL"))throw DavAcl.denied(base(),"write-acl");
     if(!writable&&!Set.of("PROPFIND","REPORT","HEAD","GET","SEARCH","OPTIONS","UNLOCK").contains(request.getMethod()))
       throw DavAcl.denied(base(),"write");
