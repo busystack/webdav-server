@@ -87,6 +87,13 @@ def main():
             "s3api", "list-objects-v2", "--bucket", bucket, "--max-keys", "1",
             "--no-paginate", "--output", "json"])
         require(json.loads(result).get("KeyCount") == 0, "Use a new, empty private restore bucket")
+        # A listing of completed keys cannot reveal pending multipart writes.
+        result = subprocess.check_output(command + [
+            "s3api", "list-multipart-uploads", "--bucket", bucket, "--max-uploads", "1",
+            "--no-paginate", "--output", "json"])
+        page = json.loads(result)
+        require(not page.get("Uploads") and page.get("IsTruncated") is False,
+                "Use a fresh restore bucket with no pending multipart uploads")
     if args.action == "preflight":
         return
     copy = command + ["s3", "cp", "--only-show-errors", "--no-progress"]

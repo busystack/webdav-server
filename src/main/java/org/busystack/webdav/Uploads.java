@@ -170,12 +170,20 @@ class Uploads {
         default -> throw new DavException(405,null);
       }
     }catch(DavException rejected){
-      response.setStatus(rejected.status());
-      response.setContentType("application/problem+json");
-      response.getOutputStream().write(JsonMapper.builder().build().writeValueAsBytes(
-          Map.of("type","about:blank","title",org.springframework.http.HttpStatus.valueOf(rejected.status()).getReasonPhrase(),
-              "status",rejected.status())));
+      problem(response,rejected.status());
+    }catch(IOException|UncheckedIOException|software.amazon.awssdk.core.exception.SdkException unavailable){
+      // A missing or short private segment is a storage failure. Never let an
+      // EOF from the backend be mistaken for a disconnected HTTP client.
+      problem(response,503);
     }
+  }
+
+  private static void problem(HttpServletResponse response,int status)throws IOException{
+    response.setStatus(status);
+    response.setContentType("application/problem+json");
+    response.getOutputStream().write(JsonMapper.builder().build().writeValueAsBytes(
+        Map.of("type","about:blank","title",org.springframework.http.HttpStatus.valueOf(status).getReasonPhrase(),
+            "status",status)));
   }
 
   private void claim(UUID owner,UUID id,long offset,UUID lease){

@@ -458,7 +458,7 @@
             }
           },
           "default": {
-            "description": "Rejected request. Typical statuses are 400, 401, 403, 404, 409, 412, 413, 415, 423 and 507. Authentication challenges may be bodyless.",
+            "description": "Rejected request. Typical statuses are 400, 401, 403, 404, 409, 412, 413, 415, 423, 503 and 507. Storage failures return 503. Authentication challenges may be bodyless.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -562,7 +562,7 @@
             }
           },
           "default": {
-            "description": "Rejected request. Typical statuses are 400, 401, 403, 404, 409, 412, 413, 415, 423 and 507. Authentication challenges may be bodyless.",
+            "description": "Rejected request. Typical statuses are 400, 401, 403, 404, 409, 412, 413, 415, 423, 503 and 507. Storage failures return 503. Authentication challenges may be bodyless.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -606,7 +606,7 @@
             }
           },
           "default": {
-            "description": "Rejected request. Typical statuses are 400, 401, 403, 404, 409, 412, 413, 415, 423 and 507. Authentication challenges may be bodyless.",
+            "description": "Rejected request. Typical statuses are 400, 401, 403, 404, 409, 412, 413, 415, 423, 503 and 507. Storage failures return 503. Authentication challenges may be bodyless.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -665,7 +665,7 @@
             }
           },
           "default": {
-            "description": "Rejected request. Typical statuses are 400, 401, 403, 404, 409, 412, 413, 415, 423 and 507. Authentication challenges may be bodyless.",
+            "description": "Rejected request. Typical statuses are 400, 401, 403, 404, 409, 412, 413, 415, 423, 503 and 507. Storage failures return 503. Authentication challenges may be bodyless.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -722,7 +722,7 @@
             }
           },
           "default": {
-            "description": "Rejected request. Typical statuses are 400, 401, 403, 404, 409, 412, 413, 415, 423 and 507. Authentication challenges may be bodyless.",
+            "description": "Rejected request. Typical statuses are 400, 401, 403, 404, 409, 412, 413, 415, 423, 503 and 507. Storage failures return 503. Authentication challenges may be bodyless.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -768,7 +768,7 @@
             }
           },
           "default": {
-            "description": "Rejected request. Typical statuses are 400, 401, 403, 404, 409, 412, 413, 415, 423 and 507. Authentication challenges may be bodyless.",
+            "description": "Rejected request. Typical statuses are 400, 401, 403, 404, 409, 412, 413, 415, 423, 503 and 507. Storage failures return 503. Authentication challenges may be bodyless.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -848,7 +848,7 @@
             }
           },
           "default": {
-            "description": "Rejected request. Typical statuses are 400, 401, 403, 404, 409, 412, 413, 415, 423 and 507. Authentication challenges may be bodyless.",
+            "description": "Rejected request. Typical statuses are 400, 401, 403, 404, 409, 412, 413, 415, 423, 503 and 507. Storage failures return 503. Authentication challenges may be bodyless.",
             "content": {
               "application/problem+json": {
                 "schema": {

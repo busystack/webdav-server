@@ -257,9 +257,10 @@ S3 bucket export BUSYSTACK_STORAGE=s3, BUSYSTACK_S3_ENDPOINT,
 BUSYSTACK_S3_REGION and BUSYSTACK_S3_BUCKET in the operator shell. The host
 endpoint must address the same storage as the service. Use Python 3.11 or
 newer and AWS CLI v2 with a private credential profile. Export needs GetObject
-on the retained object keys. Restore requires ListBucket, PutObject and
-GetObject, including permission to complete multipart transfers. Use an
-isolated empty bucket with no other writers and a fresh database. Use the
+on the retained object keys. Restore requires ListBucket, ListBucketMultipartUploads,
+PutObject and GetObject, including permission to complete multipart transfers.
+Use a fresh database and an isolated empty bucket with no other writers.
+Outstanding multipart uploads block restore even on a bucket without keys. Use the
 same storage mode for backup and restore. The exported .blobs file contains
 published objects in database UUID order. Keep temporary disk space for one
 full object in addition to both archives. The scripts fail on missing or
@@ -322,8 +323,28 @@ is read back to check its byte length and SHA-256 digest. The HTTP entity tag
 comes from the revision UUID. Run `bash scripts/verify-storage.sh --verify-package` after packaging
 to check recovery using two fresh Garage instances with independent data
 and metadata volumes. This fixture uses an active and a retained file
-version, a group grant and a dead property. It checks refusal of a
-nonempty target, exact restored values and SHA-256 readback.
+version, a group grant and a dead property. It rejects pending multipart
+uploads and completed objects in a restore destination. It checks exact
+restored values and SHA-256 readback.
+
+On the Ubuntu qualification host, run the following additional check against
+the exact final executable JAR. Use JDK 25, Linux strace with child tracing
+permitted, Python 3.11 or newer and the Docker and AWS CLI prerequisites above.
+
+```sh
+bash scripts/verify-storage.sh --verify-interruptions target/webdav-server-0.1.0.jar
+```
+
+The command prints the JAR digest and extracts its original classes and SDK
+dependencies into a private temporary directory. It exercises real file and
+directory sync, link and unlink operations with abrupt process termination
+and I/O errors. A loopback fixture then holds specific requests or replies
+to stop each worker immediately before and after a durable Garage operation.
+Independent object, multipart and part listings establish which effects took
+place. Every case retries cleanup twice and preserves unrelated keys. The
+fixture owns its bucket, volume and credentials. Keep it isolated from any
+installation. The tests cover process stops and failed system calls. They
+do not simulate physical loss of a storage device or loss of a Garage quorum.
 
 ## Resumable transfer
 
@@ -348,6 +369,14 @@ If tokens and HTTP conditions for the target. A destination change returns
 412 and preserves the upload until cancellation or expiration. A successful
 publication returns 201 or 204 and consumes the session. A new revision,
 history entry, quota update and parent change commit together.
+
+A storage failure before the HTTP response starts returns 503. In particular,
+a missing, short, long or damaged resumable segment cannot produce a successful
+publication. Query the upload offset and inspect the current resource before
+retrying a delayed operation. Terminate and restart an upload if the operator
+cannot recover its staged bytes. Reject a download that ends before the
+declared Content-Length. Once transmission has started, the server cannot
+replace its status code with a failure.
 
 ## Retention and quotas
 

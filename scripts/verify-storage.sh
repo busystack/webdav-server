@@ -51,6 +51,10 @@ ready() {
   return 1
 }
 ready
+if [[ ${1:-} == --verify-interruptions ]]; then
+  python3 -u qualification/storage/checkpoints.py "${2:?supply packaged application JAR}"
+  exit 0
+fi
 if [[ ${1:-} == --verify-package ]]; then
   export GARAGE_SOURCE=$name GARAGE_SOURCE_ENDPOINT=$GARAGE_ENDPOINT
   name="$source_name-restore"

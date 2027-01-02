@@ -1021,6 +1021,124 @@ class FileTreeIT {
   @Autowired Uploads uploads;
 
   @Test
+  void competingBindingsAndRestorationFenceInterruptedPuts()throws Exception{
+    String reserved="SELECT reserved FROM public.file_quota WHERE owner_id=?";
+    String state="SELECT id,current_version,revision,name,deleted_at FROM public.file_nodes WHERE owner_id=? ORDER BY id";
+    assertThat(sendAs("PUT","/source","copy",aliceAuth).statusCode()).isEqualTo(201);
+    for(String race:List.of("move","copy","delete","restore")){
+      var file="/"+race;
+      var initial=sendAs("PUT",file,"original",aliceAuth);
+      String first=initial.headers().firstValue("ETag").orElseThrow().replace("\"","");
+      assertThat(sendAs("PUT",file,"current",aliceAuth).statusCode()).isEqualTo(204);
+      var pipe=new java.io.PipedInputStream();
+      var request=HttpRequest.newBuilder(URI.create("https://127.0.0.1:"+port+"/team/dav"+file))
+          .header("Authorization",aliceAuth).PUT(HttpRequest.BodyPublishers.ofInputStream(()->pipe)).build();
+      CompletableFuture<HttpResponse<String>> pending;
+      List<java.util.Map<String,Object>> expected;
+      long charged;
+      try(var output=new java.io.PipedOutputStream(pipe)){
+        pending=http.sendAsync(request,HttpResponse.BodyHandlers.ofString());
+        output.write("part".getBytes(StandardCharsets.UTF_8));
+        output.flush();
+        for(int i=0;i<400&&!pending.isDone()&&jdbc.queryForObject(reserved,Long.class,alice)!=4;i++)
+          Thread.sleep(50);
+        assertThat(jdbc.queryForObject(reserved,Long.class,alice)).as(race).isEqualTo(4);
+        switch(race){
+          case "move" -> assertThat(sendAs("MOVE",file,"",aliceAuth,"Destination","/team/dav/moved")
+              .statusCode()).isEqualTo(201);
+          case "copy" -> assertThat(sendAs("COPY","/source","",aliceAuth,"Destination","/team/dav"+file)
+              .statusCode()).isEqualTo(204);
+          case "delete" -> assertThat(sendAs("DELETE",file,"",aliceAuth).statusCode()).isEqualTo(204);
+          case "restore" -> assertThat(retention("POST","/history/"+first+"/restore?href=/team/dav"+file)
+              .statusCode()).isEqualTo(204);
+        }
+        expected=jdbc.queryForList(state,alice);
+        charged=jdbc.queryForObject("SELECT used FROM public.file_quota WHERE owner_id=?",Long.class,alice);
+        output.write(42);
+      }
+      assertThat(pending.get(45,java.util.concurrent.TimeUnit.SECONDS).statusCode()).as(race).isEqualTo(409);
+      assertThat(jdbc.queryForList(state,alice)).isEqualTo(expected);
+      assertThat(jdbc.queryForObject("SELECT used=? AND reserved=0 FROM public.file_quota WHERE owner_id=?",
+          Boolean.class,charged,alice)).isTrue();
+      var view=sendAs("GET",file,"",aliceAuth);
+      switch(race){
+        case "move","delete" -> assertThat(view.statusCode()).isEqualTo(404);
+        case "copy" -> assertThat(view.body()).isEqualTo("copy");
+        case "restore" -> assertThat(view.body()).isEqualTo("original");
+      }
+      assertThat(sendAs("GET","/moved","",aliceAuth).body()).isEqualTo("current");
+    }
+  }
+
+  @Test
+  void damagedSegmentsCannotPublishOrReleaseAnotherReservation()throws Exception{
+    var old=sendAs("PUT","/assembled","prior",aliceAuth);
+    var untouched=upload("untouched",9);
+    var session=upload("assembled",6);
+    assertThat(api("PATCH",session,"abc","Upload-Offset","0").statusCode()).isEqualTo(204);
+    assertThat(api("PATCH",session,"def","Upload-Offset","3").statusCode()).isEqualTo(204);
+    UUID key=jdbc.queryForObject("SELECT object_id FROM public.file_segments WHERE upload_id=? AND start_at=3",
+        UUID.class,UUID.fromString(session.substring(1)));
+    for(String fault:List.of("missing","d","deg","defg")){
+      storage.remove(key);
+      if(!fault.equals("missing"))
+        storage.write(key,new java.io.ByteArrayInputStream(fault.getBytes(StandardCharsets.US_ASCII)),fault.length());
+      var publication=api("POST",session+"/publish","");
+      assertThat(publication.statusCode()).as(fault).isEqualTo(503);
+      assertThat(publication.headers().firstValue("Content-Type")).contains("application/problem+json");
+      assertThat(publication.body()).contains("Service Unavailable").doesNotContain("Exception",key.toString());
+      service.cleanup();
+      var before=sendAs("GET","/assembled","",aliceAuth);
+      assertThat(before.body()).isEqualTo("prior");
+      assertThat(before.headers().firstValue("ETag")).isEqualTo(old.headers().firstValue("ETag"));
+      assertThat(api("HEAD",session,"").headers().firstValue("Upload-Offset")).contains("6");
+      assertThat(jdbc.queryForObject("SELECT used=5 AND reserved=15 FROM public.file_quota WHERE owner_id=?",
+          Boolean.class,alice)).isTrue();
+      assertThat(jdbc.queryForObject("SELECT count(*) FROM public.file_versions WHERE owner_id=?",Long.class,alice))
+          .isOne();
+    }
+    storage.remove(key);
+    storage.write(key,new java.io.ByteArrayInputStream("def".getBytes(StandardCharsets.US_ASCII)),3);
+    assertThat(api("POST",session+"/publish","").statusCode()).isEqualTo(204);
+    assertThat(sendAs("GET","/assembled","",aliceAuth).body()).isEqualTo("abcdef");
+    assertThat(api("HEAD",untouched,"").headers().firstValue("Upload-Offset")).contains("0");
+    assertThat(jdbc.queryForObject("SELECT used=11 AND reserved=9 FROM public.file_quota WHERE owner_id=?",
+        Boolean.class,alice)).isTrue();
+    assertThat(api("DELETE",untouched,"").statusCode()).isEqualTo(204);
+    service.cleanup();
+    assertThat(jdbc.queryForObject("SELECT count(*) FROM public.file_objects WHERE owner_id=? AND state<>'PUBLISHED'",
+        Long.class,alice)).isZero();
+  }
+
+  @Test
+  void missingOrTruncatedContentCannotLookLikeASuccessfulDownload()throws Exception{
+    var response=sendAs("PUT","/document","original",aliceAuth);
+    assertThat(response.statusCode()).isEqualTo(201);
+    UUID key=jdbc.queryForObject("SELECT object_id FROM public.file_versions WHERE owner_id=?",UUID.class,alice);
+    for(String replacement:List.of("","cut")){
+      storage.remove(key);
+      if(!replacement.isEmpty())storage.write(key,new java.io.ByteArrayInputStream(
+          replacement.getBytes(StandardCharsets.US_ASCII)),replacement.length());
+      for(String range:List.of("","bytes=1-5")){
+        var failed=range.isEmpty()?sendAs("GET","/document","",aliceAuth)
+            :sendAs("GET","/document","",aliceAuth,"Range",range);
+        assertThat(failed.statusCode()).as(replacement+range).isEqualTo(503);
+        assertThat(failed.body()).isEmpty();
+        for(String name:List.of("Content-Range","Content-Disposition","ETag","Last-Modified","Accept-Ranges"))
+          assertThat(failed.headers().firstValue(name)).as(name).isEmpty();
+        assertThat(failed.headers().firstValue("Cache-Control")).contains("no-store");
+        assertThat(failed.headers().firstValue("X-Content-Type-Options")).contains("nosniff");
+        assertThat(failed.headers().firstValue("Content-Security-Policy")).isPresent();
+      }
+    }
+    storage.remove(key);
+    storage.write(key,new java.io.ByteArrayInputStream("original".getBytes(StandardCharsets.US_ASCII)),8);
+    var restored=sendAs("GET","/document","",aliceAuth);
+    assertThat(restored.body()).isEqualTo("original");
+    assertThat(restored.headers().firstValue("ETag")).isEqualTo(response.headers().firstValue("ETag"));
+  }
+
+  @Test
   void interruptedPostgresCommitPreservesOldBytesHistoryAndIndependentReservations()throws Exception{
     var prior=sendAs("PUT","/committed","before",aliceAuth);
     String tag=prior.headers().firstValue("ETag").orElseThrow();

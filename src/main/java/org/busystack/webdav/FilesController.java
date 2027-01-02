@@ -318,6 +318,22 @@ class FilesController {
         }
         default -> throw new DavException(405,null);
       }
+    }catch(IOException|java.io.UncheckedIOException|software.amazon.awssdk.core.exception.SdkException unavailable){
+      // Spring can classify EOFException as a disconnected client, leaving an
+      // untouched success status. A short object read also leaves buffered data.
+      // Once the response is on the wire, terminate the truncated transfer.
+      if(response.isCommitted())throw new IOException("Interrupted file transfer");
+      var retained=new LinkedHashMap<String,List<String>>();
+      for(String name:response.getHeaderNames()){
+        if(!Set.of("content-length","content-range","content-disposition","content-type","etag",
+            "last-modified","accept-ranges").contains(name.toLowerCase(Locale.ROOT)))
+          retained.put(name,List.copyOf(response.getHeaders(name)));
+      }
+      response.reset();
+      retained.forEach((name,values)->values.forEach(value->response.addHeader(name,value)));
+      response.setHeader("Cache-Control","no-store");
+      response.setStatus(503);
+      response.setContentLength(0);
     }catch(FileTree.MemberFailure blocked){
       var multi=add(document(),d("multistatus"));
       var member=add(multi,d("response"));

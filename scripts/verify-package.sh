@@ -162,6 +162,14 @@ docker compose up -d --wait --wait-timeout 180 database
 if [[ ${BUSYSTACK_STORAGE:-filesystem} == s3 ]]; then
   export BUSYSTACK_S3_ENDPOINT="${GARAGE_RESTORE_ENDPOINT:?}"
   docker network connect --alias garage "${original}restore_default" "$GARAGE_RESTORE"
+  aws_restore=(aws --endpoint-url "$BUSYSTACK_S3_ENDPOINT" s3api)
+  pending=$("${aws_restore[@]}" create-multipart-upload --bucket objects --key objects/unfinished \
+    --query UploadId --output text)
+  if python3 scripts/s3-snapshot.py preflight unused > pending.log 2>&1; then exit 1; fi
+  grep -q 'no pending multipart uploads' pending.log || { cat pending.log; exit 1; }
+  "${aws_restore[@]}" abort-multipart-upload --bucket objects --key objects/unfinished --upload-id "$pending"
+  python3 scripts/s3-snapshot.py preflight unused
+  echo "Confirmed outstanding multipart upload blocks restoration even without completed keys"
 fi
 if bash scripts/restore.sh "$dir/mismatch" > invalid.log 2>&1; then exit 1; fi
 grep -q 'Object inventory, size or digest differs from backup metadata' invalid.log || { cat invalid.log; exit 1; }
