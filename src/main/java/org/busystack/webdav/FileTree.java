@@ -56,12 +56,14 @@ class FileTree {
   private final DeploymentProperties deployment;
   private final AccountService accounts;
   private final BlobStore blobs;
+  private final UploadPolicy policy;
   private final long initialQuota;
   private final org.springframework.security.oauth2.server.resource.introspection.OpaqueTokenIntrospector introspector;
 
   FileTree(FileAccess access,JdbcTemplate db,TransactionTemplate tx,DeploymentProperties deployment,
       org.springframework.security.oauth2.server.resource.introspection.OpaqueTokenIntrospector introspector,
-      AccountService accounts,BlobStore blobs,@Value("${busystack.quota-bytes:68719476736}") long quota){
+      AccountService accounts,BlobStore blobs,UploadPolicy policy,@Value("${busystack.quota-bytes:68719476736}") long quota){
+    this.policy=policy;
     this.access=access;this.db=db;this.tx=tx;this.deployment=deployment;this.accounts=accounts;this.blobs=blobs;
     this.initialQuota=quota;
     this.introspector=introspector;
@@ -258,6 +260,7 @@ class FileTree {
     Node root=root(owner);
     Target target=lookup(root,path);
     checkPublication(root,target,path,r);
+    policy.admit(target.name(),length,"PUT".equals(r.getMethod())?r.getContentType():null);
     reserve(owner,length);
     UUID key=UUID.randomUUID();
     db.update("INSERT INTO public.file_objects(id,owner_id,bytes,state,deadline) VALUES (?,?,?,'STAGING',now()+interval '1 day')",
@@ -275,8 +278,10 @@ class FileTree {
     try{
       InputStream stream=r.getInputStream();
       if(length<0)stream=new FilterInputStream(stream){
+        long received;
         @Override public int read(byte[] buf,int offset,int amount)throws IOException{
           int n=super.read(buf,offset,amount);
+          if(n>0)policy.size(received+=n);
           if(n>0)tx.executeWithoutResult(status->{
             reserve(owner,n);
             if(db.update("UPDATE public.file_objects SET bytes=bytes+? WHERE id=? AND state='STAGING'",
@@ -289,7 +294,7 @@ class FileTree {
           return read(one,0,1)<0?-1:one[0]&255;
         }
       };
-      var stored=writeStage(owner,ticket.object(),stream,length);
+      var stored=writeFinal(owner,ticket.object(),stream,length);
       return tx.execute(status->publish(owner,path,r,ticket,stored));
     }catch(IOException|RuntimeException failure){
       tx.executeWithoutResult(status->abandon(ticket.object()));
@@ -301,6 +306,7 @@ class FileTree {
     var root=root(owner);
     Target target=lookup(root,path);
     checkPublication(root,target,path,r);
+    policy.admit(target.name(),stored.bytes(),"PUT".equals(r.getMethod())?r.getContentType():null);
     if(!ticket.parent().equals(target.parent().id())
         ||!Objects.equals(ticket.node(),target.node()==null?null:target.node().id())
         ||!Objects.equals(ticket.version(),target.node()==null?null:target.node().version()))
@@ -310,12 +316,13 @@ class FileTree {
     if(db.update("""
         UPDATE public.file_objects SET state='PUBLISHED',checksum=?,deadline=NULL
         WHERE id=? AND owner_id=? AND bytes=? AND state='STAGING' AND deadline>clock_timestamp()
-        """,stored.checksum(),ticket.object(),owner,stored.bytes())!=1)throw new DavException(409,null);
+          AND (NOT ? OR verified_text)
+        """,stored.checksum(),ticket.object(),owner,stored.bytes(),policy.textOnly())!=1)throw new DavException(409,null);
     db.update("UPDATE public.file_quota SET reserved=reserved-?,used=used+? WHERE owner_id=?",
         stored.bytes(),stored.bytes(),owner);
     String media="PUT".equals(r.getMethod())?r.getContentType():"application/octet-stream";
     if(media==null||media.length()>255||media.chars().anyMatch(Character::isISOControl))media="application/octet-stream";
-    return commitRevision(owner,target,ticket.object(),media);
+    return commitRevision(owner,target,ticket.object(),policy.textOnly()?UploadPolicy.TEXT:media);
   }
 
   private Publication commitRevision(UUID owner,Target target,UUID object,String media){
@@ -386,11 +393,25 @@ class FileTree {
   }
 
   BlobStore.Stored writeStage(UUID owner,UUID key,InputStream input,long length)throws IOException{
+    return writeStage(owner,key,input,length,false);
+  }
+
+  BlobStore.Stored writeFinal(UUID owner,UUID key,InputStream input,long length)throws IOException{
+    policy.size(length);
+    return writeStage(owner,key,input,length,true);
+  }
+
+  private BlobStore.Stored writeStage(UUID owner,UUID key,InputStream input,long length,boolean complete)throws IOException{
     liveStreams.add(key);
     boolean lost;
     BlobStore.Stored stored;
     try{
       stored=blobs.write(key,input,length);
+      if(complete&&policy.textOnly()){
+        policy.verify(blobs,key,stored);
+        if(db.update("UPDATE public.file_objects SET verified_text=true WHERE id=? AND owner_id=? AND state='STAGING'",
+            key,owner)!=1)throw new DavException(409,null);
+      }
     }finally{
       liveStreams.remove(key);
       // A process paused beyond the renewal window can resume after cleanup.
@@ -422,9 +443,20 @@ class FileTree {
         """, leases, 100, (stmt, lease) -> stmt.setObject(1,lease));
   }
 
+  // Walks, restores and aliases must validate the destination name even when
+  // the same immutable key was already verified for another binding.
+  private void checkStored(String name,UUID key,String media){
+    if(!policy.textOnly())return;
+    policy.name(name);
+    if(!UploadPolicy.TEXT.equals(media)||!db.queryForObject("""
+        SELECT EXISTS(SELECT FROM public.file_objects WHERE id=? AND state='PUBLISHED' AND verified_text)
+        """,Boolean.class,key))throw new DavException(403,null);
+  }
+
   Download download(UUID owner,List<String> path,HttpServletRequest request){
     var active = inspect(owner,path,request,node->{
       if(node.folder())throw new DavException(405,null);
+      checkStored(node.name(),node.blob(),node.type());
       UUID lease=db.queryForObject("INSERT INTO public.file_downloads(object_id) VALUES (?) RETURNING id",
           UUID.class,node.blob());
       return new Download(node,lease);
@@ -647,6 +679,7 @@ class FileTree {
 
   private void verifyDepth(Node source,List<String> path,boolean transfer){
     checkPath(path,source.folder());
+    if(!source.folder())checkStored(path.getLast(),source.blob(),source.type());
     if(source.folder())for(var child:childrenOf(source)){
       var nested=new ArrayList<>(path);nested.add(child.name());
       try{verifyDepth(child,nested,transfer);}
@@ -668,6 +701,7 @@ class FileTree {
   // Charge its logical length independently, even when physical bytes are shared.
   private void copy(UUID owner,Node source,Target target,boolean descend,List<String> path){
     checkPath(path,source.folder());
+    if(!source.folder())checkStored(target.name(),source.blob(),source.type());
     var id=create(owner,target,source.folder());
     db.update("UPDATE public.file_nodes SET dead=?,label=(SELECT label FROM public.file_nodes WHERE id=?) WHERE id=?",
         source.dead(),source.id(),id);
@@ -735,7 +769,7 @@ class FileTree {
       return target.node()==null?prepare(owner,path,r,0,true):null;
     });
     try{
-      var empty=ticket==null?null:writeStage(owner,ticket.object(),InputStream.nullInputStream(),0);
+      var empty=ticket==null?null:writeFinal(owner,ticket.object(),InputStream.nullInputStream(),0);
       return tx.execute(status->{
         if(ticket!=null)publish(owner,path,r,ticket,empty);
         var lock=applyLock(owner,path,r,body,ticket!=null,lifetime);
@@ -957,6 +991,7 @@ class FileTree {
         owner,target.node().id(),revision);
     if(contents.isEmpty())throw new DavException(404,null);
     var value=contents.getFirst();
+    checkStored(target.name(),value.id(),value.media());
     if(db.update("UPDATE public.file_quota SET used=used+? WHERE owner_id=? AND ?<=quota-used-reserved",
         value.length(),owner,value.length())!=1)throw new DavException(507,d("quota-not-exceeded"));
     return commitRevision(owner,target,value.id(),value.media());

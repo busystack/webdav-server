@@ -138,24 +138,28 @@ staging expires after one day. A filesystem backup requires stopping every
 writer and cleanup worker, then copying all objects together with the
 corresponding PostgreSQL backup and configuration before restarting.
 
-### Download scanning
+### Upload profiles
 
-Every file response suggests the fixed attachment name `download.bin`.
-An uploaded path or media type cannot supply the suggested extension.
-Keep the default private deployment limited to trusted content sources.
-For untrusted content, including shares writable by untrusted parties,
-enable ClamAV on **every** serving replica before accepting that content.
-Use a maintained, signature-updated local clamd on a restricted Unix socket.
-The default deployment has no antivirus daemon.
+The standard service uses the `opaque` profile. It accepts arbitrary byte
+streams under valid DAV member names up to the owner's remaining quota,
+including retained data and outstanding reservations. It never unpacks
+archives, transforms files or executes their contents. The client-supplied
+media type describes a representation. This service makes no claim of
+file-type verification for unrestricted storage. Use it with trusted writers
+and treat all downloaded content as untrusted data.
 
-Add a Compose override such as the following, with the host socket directory
-and read/write access to its socket for the application UID 10001. Mount
-the directory so a clamd restart can replace the socket.
+For a deployment requiring extension and content verification on **every**
+file, use the `utf8-text` profile together with the scanning settings below.
+Set the same environment on every writer and serving process. This example
+combines both requirements in a local Compose override. Mount the socket
+directory so clamd can replace its socket on restart. UID 10001 must be
+able to connect.
 
 ```yaml
 services:
   application:
     environment:
+      BUSYSTACK_UPLOAD_PROFILE: utf8-text
       BUSYSTACK_CLAMD_REQUIRED: "true"
       BUSYSTACK_CLAMD_SOCKET: /run/clamav/clamd.sock
       BUSYSTACK_CLAMD_MAXIMUM: "26214400"
@@ -163,6 +167,43 @@ services:
     volumes:
       - /run/clamav:/run/clamav:ro
 ```
+
+Use a dedicated text repository. Only a nonempty name followed by `.txt`
+in any letter case can identify a file. Collection names are unaffected.
+The maximum file length is 26,214,400 bytes, subject to the smaller available
+quota. Empty text is valid. Direct PUT accepts a missing Content-Type or
+text/plain with an optional UTF-8 charset. The complete object must decode
+as strict UTF-8. Tab, carriage return and line feed are the only permitted
+ISO control characters. The server reads back the stored bytes and verifies
+their SHA-256 before publication. A mismatched extension returns 403,
+excess size 413 and incompatible media or malformed content 415.
+
+Tus PATCH segments remain private. A code point may span multiple segments.
+The completed object undergoes the same validation at publish time. Invalid
+data leaves the old resource intact. Terminate the rejected upload to release
+its reservation or let it expire. COPY, MOVE, trash recovery and version
+restoration check the new name and the validation record for each referenced
+immutable object. The same rule applies to creating a locked empty file.
+
+Migration V11 adds this record with a false default. Files from the opaque
+profile and pre-existing revisions remain unverified. The text profile
+refuses to download, copy, move or restore those objects. The upgrade never
+deletes or modifies their bytes. Retain an isolated original backup and
+import eligible files by ordinary validated PUT to a separate text service.
+Do not mark an old object valid by editing the database. All profiles use a
+generated download filename, `download.txt` for verified text and
+`download.bin` for opaque files. Neither the path nor the request media type
+controls the generated extension.
+
+### Download scanning
+
+For untrusted content, including shares writable by untrusted parties,
+enable ClamAV on **every** serving replica before accepting that content.
+Use a maintained, signature-updated local clamd on a restricted Unix socket.
+The default deployment has no antivirus daemon. To preserve unrestricted
+storage with scanning, omit only BUSYSTACK_UPLOAD_PROFILE in the example.
+This permits arbitrary file types, so the all-file type policy no longer
+applies.
 
 Configure the [clamd INSTREAM service](https://docs.clamav.net/manual/Usage/ClamdProtocol.html)
 to accept the selected maximum. Set StreamMaxLength, MaxFileSize and MaxScanSize

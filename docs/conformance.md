@@ -289,3 +289,18 @@ when an operator disables one credential mechanism.
   protected owner remains in place after replacement. A disabled account
   is never returned as a searchable principal. A referenced but unavailable
   principal receives an individual 404 in an ACL principal report.
+
+## Verified text storage
+
+For the ASVS Level 2 file-type profile, the [deployment settings](../README.md#upload-profiles)
+combine a strict text-only type policy and mandatory ClamAV on every
+serving replica. The default opaque setting preserves arbitrary byte storage.
+The two deployments have different file acceptance contracts.
+
+| Boundary | Before | After | Check |
+| --- | --- | --- | --- |
+| UploadPolicy.admit | No content allocation | A .txt name, optional plain UTF-8 type and size passed preflight. No file type has yet been certified. | TypedUploadIT and TypedGarageIT |
+| FileTree.writeFinal | Private staged key pinned by writer | Full readback verifies UTF-8 and SHA-256. The marker alone does not publish the staging key. | segmentBoundariesDoNotAuthorizeIncompleteOrMislabelledContent |
+| Final publication | An unverified key cannot pass the typed UPDATE predicate | An immutable published key carries its validation state with every retained reference. | onlyVerifiedTextCanBePublishedRenamedCopiedOrRestored |
+| COPY, MOVE and restoration | Name and immutable marker checked under the owner lock | Ineligible legacy content fails the transaction. The prior mapping and quota remain unchanged. | onlyVerifiedTextCanBePublishedRenamedCopiedOrRestored |
+| Download | Current visibility and validation state precede the lease | The scanner sees the full pinned object even for partial responses. | DownloadScannerTest.rangeRequiresCleanVerdictOverEntireObject |

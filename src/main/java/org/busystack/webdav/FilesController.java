@@ -22,8 +22,10 @@ class FilesController {
   private final FileTree tree;
   private final BlobStore blobs;
   private final DownloadScanner scanner;
+  private final UploadPolicy uploadPolicy;
 
-  FilesController(FileTree tree,BlobStore blobs,FileAccess access,DownloadScanner scanner){
+  FilesController(FileTree tree,BlobStore blobs,FileAccess access,DownloadScanner scanner,UploadPolicy uploadPolicy){
+    this.uploadPolicy=uploadPolicy;
     this.access=access;this.tree=tree;this.blobs=blobs;this.scanner=scanner;
   }
 
@@ -378,7 +380,8 @@ class FilesController {
     response.setHeader("Accept-Ranges","bytes");
     // File names and media metadata are controlled by the writer, including
     // shared-folder authors. Never suggest an executable extension to a browser.
-    response.setHeader("Content-Disposition","attachment; filename=\"download.bin\"");
+    response.setHeader("Content-Disposition",uploadPolicy.textOnly()
+        ?"attachment; filename=\"download.txt\"":"attachment; filename=\"download.bin\"");
     if(HttpConditions.notModified(request,node.etag(),modified)){response.setStatus(304);return;}
     long start=0,count=node.length();
     String selectedRange=null;

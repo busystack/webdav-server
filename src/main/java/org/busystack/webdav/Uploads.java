@@ -262,7 +262,7 @@ class Uploads {
     var lease=UUID.randomUUID();
     var key=stage(owner,upload,lease);
     try(var stream=new Segments(id,upload.size())){
-      var stored=files.writeStage(owner,key,stream,upload.size());
+      var stored=files.writeFinal(owner,key,stream,upload.size());
       return tx.execute(status->{
         files.lockCurrent(owner);
         active(owner,id);

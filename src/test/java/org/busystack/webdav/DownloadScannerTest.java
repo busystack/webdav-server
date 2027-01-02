@@ -32,7 +32,7 @@ class DownloadScannerTest {
     var node=new FileTree.Node(UUID.randomUUID(),UUID.randomUUID(),"file",false,1,UUID.randomUUID(),
         key,data.length,"application/octet-stream",now,now,null);
     var scanner=new DownloadScanner(true,path.toString(),data.length,5);
-    var controller=new FilesController(null,local,null,scanner);
+    var controller=new FilesController(null,local,null,scanner,new UploadPolicy("opaque"));
     var request=new MockHttpServletRequest("GET","/dav/file");
     request.addHeader("Range","bytes=1-2");
     try(var peer=ServerSocketChannel.open(StandardProtocolFamily.UNIX);
