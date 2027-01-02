@@ -171,8 +171,6 @@ class FilesController {
         }
         case "COPY","MOVE" -> response.setStatus(tree.transfer(owner,path,request)?201:204);
         case "DELETE" -> {
-          if(request.getHeader("Depth")!=null&&!"infinity".equals(request.getHeader("Depth")))
-            throw new DavException(400,null);
           tree.delete(owner,path,request);response.setStatus(204);
         }
         case "LOCK" -> {
@@ -180,7 +178,12 @@ class FilesController {
           var result=tree.lock(owner,path,request,body);
           var lock=result.value();
           var root=add(document(),d("prop"));
-          describeLock(add(root,d("lockdiscovery")),lock,result.rootHref(),result.lifetime());
+          var discovery=add(root,d("lockdiscovery"));
+          for(var item:result.discovery()){
+            long remaining=item.lock().token().equals(lock.token())?result.lifetime():
+                Math.max(0,item.lock().expires().getEpochSecond()-Instant.now().getEpochSecond());
+            describeLock(discovery,item.lock(),item.href(),remaining);
+          }
           response.setHeader("Timeout","Second-"+result.lifetime());
           if(body.length>0)response.setHeader("Lock-Token","<"+lock.uri()+">");
           xml(response,result.created()?201:200,bytes(root.getOwnerDocument()));

@@ -227,7 +227,7 @@ class FileTree {
         """,length,owner,length)!=1)throw new DavException(507,d("quota-not-exceeded"));
   }
 
-  Ticket prepare(UUID owner,List<String> path,HttpServletRequest r,long length){
+  Ticket prepare(UUID owner,List<String> path,HttpServletRequest r,long length,boolean writeNow){
     Node root=root(owner);
     Target target=lookup(root,path);
     checkPublication(root,target,path,r);
@@ -235,13 +235,14 @@ class FileTree {
     UUID key=UUID.randomUUID();
     db.update("INSERT INTO public.file_objects(id,owner_id,bytes,state,deadline) VALUES (?,?,?,'STAGING',now()+interval '1 day')",
         key,owner,length);
+    if(writeNow)protectStage(key);
     return new Ticket(key,target.parent().id(),target.node()==null?null:target.node().id(),
         target.node()==null?null:target.node().version());
   }
 
   Publication put(UUID owner,List<String> path,HttpServletRequest r)throws IOException {
     long length=r.getContentLengthLong();
-    Ticket ticket=tx.execute(t->prepare(owner,path,r,Math.max(0,length)));
+    Ticket ticket=tx.execute(t->prepare(owner,path,r,Math.max(0,length),true));
     try{
       InputStream stream=r.getInputStream();
       if(length<0)stream=new FilterInputStream(stream){
@@ -259,7 +260,7 @@ class FileTree {
           return read(one,0,1)<0?-1:one[0]&255;
         }
       };
-      var stored=blobs.write(ticket.object(),stream,length);
+      var stored=writeStage(owner,ticket.object(),stream,length);
       return tx.execute(status->publish(owner,path,r,ticket,stored));
     }catch(IOException|RuntimeException failure){
       tx.executeWithoutResult(status->abandon(ticket.object()));
@@ -277,7 +278,7 @@ class FileTree {
       throw new DavException(412,null);
     if(db.update("""
         UPDATE public.file_objects SET state='PUBLISHED',checksum=?,deadline=NULL
-        WHERE id=? AND owner_id=? AND bytes=? AND state='STAGING' AND deadline>now()
+        WHERE id=? AND owner_id=? AND bytes=? AND state='STAGING' AND deadline>clock_timestamp()
         """,stored.checksum(),ticket.object(),owner,stored.bytes())!=1)throw new DavException(409,null);
     db.update("UPDATE public.file_quota SET reserved=reserved-?,used=used+? WHERE owner_id=?",
         stored.bytes(),stored.bytes(),owner);
@@ -331,23 +332,57 @@ class FileTree {
         """,UUID.class)){
       try {
         tx.executeWithoutResult(status->abandon(key));
-        if (db.queryForList("SELECT id FROM public.file_objects WHERE id=? AND state='CLEANUP'",UUID.class,key).isEmpty())continue;
+        // Compare the row version across slow storage I/O. A very late writer
+        // can have requeued this key after a stale cleanup removed the object.
+        var marker=db.queryForList("SELECT xmin::text FROM public.file_objects WHERE id=? AND state='CLEANUP'",
+            String.class,key);
+        if(marker.isEmpty())continue;
         blobs.remove(key);
-        db.update("DELETE FROM public.file_objects WHERE id=? AND state='CLEANUP'",key);
+        db.update("DELETE FROM public.file_objects WHERE id=? AND state='CLEANUP' AND xmin::text=?",key,marker.getFirst());
       } catch(IOException|RuntimeException unavailable) {
         org.slf4j.LoggerFactory.getLogger(FileTree.class).warn("Pending staging cleanup will retry");
       }
     }
   }
 
-  record Download(Node node,UUID lease){}
-  private final Set<UUID> liveDownloads = java.util.concurrent.ConcurrentHashMap.newKeySet();
+  // A stream pins its immutable key across processes. Reuse the download lease
+  // table so both readers and writers block physical removal and renew the same
+  // way. Install this pin in the transaction that creates the staging row.
+  void protectStage(UUID key) {
+    db.update("INSERT INTO public.file_downloads(id,object_id) VALUES (?,?)",key,key);
+  }
 
-  // Refresh only this process's open responses. A crashed worker cannot renew
+  BlobStore.Stored writeStage(UUID owner,UUID key,InputStream input,long length)throws IOException{
+    liveStreams.add(key);
+    boolean lost;
+    BlobStore.Stored stored;
+    try{
+      stored=blobs.write(key,input,length);
+    }finally{
+      liveStreams.remove(key);
+      // A process paused beyond the renewal window can resume after cleanup.
+      // If its pin was lost, leave a durable retry even for a late S3 completion.
+      lost=db.update("DELETE FROM public.file_downloads WHERE id=? AND object_id=?",key,key)!=1;
+      if(lost){
+        db.update("""
+            INSERT INTO public.file_objects(id,owner_id,bytes,state,deadline)
+            VALUES (?,?,0,'CLEANUP',now()) ON CONFLICT (id) DO UPDATE SET deadline=clock_timestamp()
+            WHERE file_objects.state='CLEANUP'
+            """,key,owner);
+      }
+    }
+    if(lost)throw new DavException(409,null);
+    return stored;
+  }
+
+  record Download(Node node,UUID lease){}
+  private final Set<UUID> liveStreams = java.util.concurrent.ConcurrentHashMap.newKeySet();
+
+  // Refresh only this process's active streams. A crashed worker cannot renew
   // its leases, and another worker never extends them accidentally.
   @Scheduled(fixedDelay=300000)
   void renewDownloads() {
-    var leases = List.copyOf(liveDownloads);
+    var leases = List.copyOf(liveStreams);
     if (!leases.isEmpty()) db.batchUpdate("""
         UPDATE public.file_downloads SET expires_at=clock_timestamp()+interval '24 hours'
         WHERE id=? AND expires_at>clock_timestamp()
@@ -361,12 +396,12 @@ class FileTree {
           UUID.class,node.blob());
       return new Download(node,lease);
     });
-    liveDownloads.add(active.lease());
+    liveStreams.add(active.lease());
     return active;
   }
 
   void finished(Download download){
-    liveDownloads.remove(download.lease());
+    liveStreams.remove(download.lease());
     db.update("DELETE FROM public.file_downloads WHERE id=?",download.lease());
   }
 
@@ -436,6 +471,8 @@ class FileTree {
       var node=target.node();
       if(node==null)throw new DavException(404,null);
       if(target.parent()==null)throw new DavException(403,null);
+      if(node.folder()&&r.getHeader("Depth")!=null
+          &&!Collections.list(r.getHeaders("Depth")).equals(List.of("infinity")))throw new DavException(400,null);
       var tokens=evaluate(root,path,r,node,true);
       remove(target,tokens);
     });
@@ -581,7 +618,8 @@ class FileTree {
 
   String lockHref(Lock lock){return rootHref(lock.root());}
 
-  record LockResult(Lock value,boolean created,String rootHref,int lifetime){}
+  record DiscoveredLock(Lock lock,String href){}
+  record LockResult(Lock value,boolean created,List<DiscoveredLock> discovery,int lifetime){}
 
   // RFC 4918 §§6.6 and 10.7. Negotiate finite leases, maximum ten minutes.
   private static int lockLifetime(HttpServletRequest request) {
@@ -607,14 +645,18 @@ class FileTree {
     if(body.length>0&&Collections.list(r.getHeaders("Depth")).size()>1)throw new DavException(400,null);
     var ticket=body.length==0?null:tx.execute(status->{
       var target=lookup(root(owner),path);
-      return target.node()==null?prepare(owner,path,r,0):null;
+      return target.node()==null?prepare(owner,path,r,0,true):null;
     });
     try{
-      var empty=ticket==null?null:blobs.write(ticket.object(),InputStream.nullInputStream(),0);
+      var empty=ticket==null?null:writeStage(owner,ticket.object(),InputStream.nullInputStream(),0);
       return tx.execute(status->{
         if(ticket!=null)publish(owner,path,r,ticket,empty);
         var lock=applyLock(owner,path,r,body,ticket!=null,lifetime);
-        return new LockResult(lock,ticket!=null,lockHref(lock),lifetime);
+        // RFC 4918 §9.10.2 requires the full property on refresh, including
+        // unaffected shared locks. Snapshot paths under the same owner lock.
+        var active=body.length==0?locks(lookup(root(owner),path).node()):List.of(lock);
+        var discovery=active.stream().map(item->new DiscoveredLock(item,lockHref(item))).toList();
+        return new LockResult(lock,ticket!=null,discovery,lifetime);
       });
     }catch(IOException|RuntimeException failure){
       if(ticket!=null)tx.executeWithoutResult(status->abandon(ticket.object()));
@@ -631,9 +673,13 @@ class FileTree {
         // RFC 4918 §9.10.2 accepts any URI within the lock's scope.
         var lock=locks(node).stream().filter(l->tokens.contains(l.uri()))
             .findFirst().orElseThrow(()->new DavException(412,null));
-        if(db.update("UPDATE public.file_locks SET expires_at=clock_timestamp()+make_interval(secs=>?) WHERE token=? AND holder=?",
-            lifetime,lock.token(),access.user(owner))!=1)throw new DavException(403,null);
-        return locks(node).stream().filter(l->l.token().equals(lock.token())).findFirst().orElseThrow();
+        if(!lock.holder().equals(access.user(owner)))throw new DavException(403,null);
+        if(db.update("""
+            UPDATE public.file_locks SET expires_at=clock_timestamp()+make_interval(secs=>?)
+            WHERE token=? AND holder=? AND expires_at>clock_timestamp()
+            """,lifetime,lock.token(),access.user(owner))!=1)throw new DavException(412,null);
+        return locks(node).stream().filter(l->l.token().equals(lock.token())).findFirst()
+            .orElseThrow(()->new DavException(412,null));
       }
       var info=parse(body);
       if(!is(info,DAV,"lockinfo"))throw new DavException(400,null);

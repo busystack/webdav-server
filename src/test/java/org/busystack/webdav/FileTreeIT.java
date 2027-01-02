@@ -169,6 +169,8 @@ class FileTreeIT {
       assertThat(sendAs("MKCOL","/"+name+"/","",aliceAuth).statusCode()).isEqualTo(201);
       assertThat(sendAs("PUT","/"+name+"/file","data"+name,aliceAuth).statusCode()).isEqualTo(201);
     }
+    assertThat(sendAs("DELETE","/from/","",aliceAuth,"Depth","infinity","Depth","0").statusCode()).isEqualTo(400);
+    assertThat(sendAs("GET","/from/file","",aliceAuth).body()).isEqualTo("datafrom");
     for(String path:List.of("/to/file","/from/file")){
       String token=sendAs("LOCK",path,LOCK_INFO,aliceAuth).headers().firstValue("Lock-Token").orElseThrow();
       if(path.startsWith("/to"))blocked(sendAs("COPY","/from/","",aliceAuth,"Destination",base+"to/"),
@@ -529,6 +531,100 @@ class FileTreeIT {
     var location=response.headers().firstValue("Location").orElseThrow();
     assertThat(location).startsWith("https://calendar.example/team/api/v1/uploads/");
     return location.substring(location.lastIndexOf('/'));
+  }
+
+  @Autowired BlobStore storage;
+
+  @Test
+  void cleanupCannotRetireAWriterWaitingForItsFirstFullBlock()throws Exception{
+    for(boolean tus:List.of(false,true)){
+      var session=tus?upload("late",5):"";
+      var request=tus?HttpRequest.newBuilder(URI.create("https://127.0.0.1:"+port+"/team/api/v1/uploads"+session))
+          .header("Authorization",aliceAuth).header("Tus-Resumable","1.0.0")
+          .header("Upload-Offset","0").header("Content-Type","application/offset+octet-stream")
+          :request("/late",aliceAuth);
+      var pipe=new java.io.PipedInputStream();
+      var body=HttpRequest.BodyPublishers.ofInputStream(()->pipe);
+      CompletableFuture<HttpResponse<String>> pending;
+      UUID key;
+      try(var output=new java.io.PipedOutputStream(pipe)){
+        pending=http.sendAsync(request.method(tus?"PATCH":"PUT",body).build(),HttpResponse.BodyHandlers.ofString());
+        output.write("part".getBytes(StandardCharsets.UTF_8));
+        output.flush();
+        // The body remains shorter than a single S3 block. A committed write lease
+        // precedes all storage effects, even if a different process runs cleanup.
+        String active="""
+            SELECT o.id FROM public.file_objects o JOIN public.file_downloads d ON d.object_id=o.id
+            WHERE o.owner_id=? AND o.state='STAGING' AND o.bytes=?
+            """;
+        int bytes=tus?0:4;
+        for(int i=0;i<300 && !pending.isDone() &&
+            jdbc.queryForList(active,UUID.class,alice,bytes).isEmpty();i++)Thread.sleep(50);
+        key=jdbc.queryForObject(active,UUID.class,alice,bytes);
+        assertThat(jdbc.update("""
+            UPDATE public.file_objects SET deadline=clock_timestamp()-interval '1 second'
+            WHERE owner_id=? AND state='STAGING'
+            """,alice)).isEqualTo(tus?2:1);
+        service.cleanup();
+        assertThat(jdbc.queryForObject(active,UUID.class,alice,bytes)).isEqualTo(key);
+        assertThat(pending).isNotDone();
+        output.write(42);
+      }
+      assertThat(pending.get(30,java.util.concurrent.TimeUnit.SECONDS).statusCode()).isEqualTo(tus?404:409);
+      if(tus)assertThat(api("HEAD",session,"").statusCode()).isEqualTo(404);
+      assertThat(sendAs("GET","/late","",aliceAuth).statusCode()).isEqualTo(404);
+      assertThat(jdbc.queryForObject("SELECT used=0 AND reserved=0 FROM public.file_quota WHERE owner_id=?",
+          Boolean.class,alice)).isTrue();
+      service.cleanup();
+      assertThat(jdbc.queryForList("SELECT id FROM public.file_objects WHERE owner_id=?",UUID.class,alice)).isEmpty();
+      assertThat(jdbc.queryForList("SELECT id FROM public.file_downloads WHERE object_id=?",UUID.class,key)).isEmpty();
+      assertThatThrownBy(()->{try(var input=storage.open(key)){input.read();}}).isInstanceOfAny(
+          java.nio.file.NoSuchFileException.class,software.amazon.awssdk.services.s3.model.NoSuchKeyException.class);
+    }
+  }
+
+  @Test
+  void lateCompletionAfterLossOfWriterLeaseRequeuesTheExactKey()throws Exception{
+    // A worker suspended for more than a day resumes after a different worker
+    // has expired its lease and swept the original staging record.
+    var key=UUID.randomUUID();
+    var bytes="late result".getBytes(StandardCharsets.UTF_8);
+    new org.springframework.transaction.support.TransactionTemplate(transactions).executeWithoutResult(status->{
+      jdbc.update("""
+          INSERT INTO public.file_objects(id,owner_id,bytes,state,deadline)
+          VALUES (?,?,0,'STAGING',now()-interval '1 minute')
+          """,key,alice);
+      service.protectStage(key);
+      jdbc.update("UPDATE public.file_downloads SET expires_at=now()-interval '1 minute' WHERE object_id=?",key);
+    });
+    service.cleanup();
+    assertThat(jdbc.queryForList("SELECT id FROM public.file_objects WHERE id=?",UUID.class,key)).isEmpty();
+    assertThatThrownBy(()->service.writeStage(alice,key,new java.io.ByteArrayInputStream(bytes),bytes.length))
+        .isInstanceOfSatisfying(org.busystack.dav.protocol.DavException.class,ex->assertThat(ex.status()).isEqualTo(409));
+    service.cleanup();
+    assertThat(jdbc.queryForList("SELECT id FROM public.file_objects WHERE id=?",UUID.class,key)).isEmpty();
+    assertThatThrownBy(()->{try(var input=storage.open(key)){input.read();}}).isInstanceOfAny(
+        java.nio.file.NoSuchFileException.class,software.amazon.awssdk.services.s3.model.NoSuchKeyException.class);
+  }
+
+  @Test
+  void sharedRefreshReturnsAllLocksAndOnlyExtendsTheRequestedOne()throws Exception{
+    assertThat(sendAs("PUT","/leaf","data",aliceAuth).statusCode()).isEqualTo(201);
+    assertThat(sendAs("DELETE","/leaf","",aliceAuth,"Depth","0").statusCode()).isEqualTo(204);
+    assertThat(sendAs("PUT","/locked","data",aliceAuth).statusCode()).isEqualTo(201);
+    var body=LOCK_INFO.replace("exclusive","shared");
+    var first=sendAs("LOCK","/locked",body,aliceAuth).headers().firstValue("Lock-Token").orElseThrow();
+    var second=sendAs("LOCK","/locked",body,aliceAuth).headers().firstValue("Lock-Token").orElseThrow();
+    var other=UUID.fromString(second.substring("<urn:uuid:".length(),second.length()-1));
+    String sql="SELECT expires_at FROM public.file_locks WHERE token=?";
+    var before=jdbc.queryForObject(sql,java.sql.Timestamp.class,other);
+    var refresh=sendAs("LOCK","/locked","",aliceAuth,"If","("+first+")","Timeout","Second-45");
+    assertThat(refresh.statusCode()).isEqualTo(200);
+    assertThat(refresh.headers().firstValue("Lock-Token")).isEmpty();
+    assertThat(refresh.body()).contains("Second-45",first.substring(1,first.length()-1),other.toString());
+    assertThat(jdbc.queryForObject(sql,java.sql.Timestamp.class,other)).isEqualTo(before);
+    jdbc.update("UPDATE public.file_locks SET expires_at=clock_timestamp()-interval '1 second' WHERE token=?",other);
+    assertThat(sendAs("LOCK","/locked","",aliceAuth,"If","("+second+")").statusCode()).isEqualTo(412);
   }
 
   @Test

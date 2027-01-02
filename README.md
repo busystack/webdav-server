@@ -251,8 +251,13 @@ account (default 64 GiB). Old revisions and trash are retained until explicit
 purge. Collections retain change metadata for synchronization. Pagination
 cursors last 24 hours. Purge detaches content and asynchronously reclaims blobs
 only after all revision references and active download leases have gone.
-Each worker renews its own download leases every five minutes. A lease from
-a crashed worker can delay collection for up to 24 hours.
+Each worker renews its own stream leases every five minutes. The staging
+transaction also pins a new object before a PUT, an unmapped LOCK, a tus
+PATCH or final assembly starts writing it. The pin protects that key
+independently of the upload deadline. An expired session cannot publish
+the result. A lease from a crashed worker can delay collection for up to
+24 hours. Cleanup retries use the PostgreSQL row version to retain any
+new cleanup request received during a slow deletion.
 Keep additional capacity for staged segments and the assembled object.
 
 ## Search and synchronization

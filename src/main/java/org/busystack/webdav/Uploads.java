@@ -81,7 +81,7 @@ class Uploads {
       throw new DavException(400,null);
     var path=files.path(url);
     return tx.execute(status->{
-      var ticket=files.prepare(owner,path,r,length);
+      var ticket=files.prepare(owner,path,r,length,false);
       db.update("""
           INSERT INTO public.file_uploads(id,owner_id,target,metadata,parent_id,node_id,previous_version)
           VALUES (?,?,?,?,?,?,?)
@@ -194,6 +194,7 @@ class Uploads {
       db.update("""
           INSERT INTO public.file_objects(id,owner_id,bytes,state,deadline) VALUES (?, ?, 0, 'STAGING', ?)
           """,object,owner,java.sql.Timestamp.from(upload.expiry()));
+      files.protectStage(object);
       return object;
     });
   }
@@ -222,7 +223,7 @@ class Uploads {
           byte[] one=new byte[1];return read(one,0,1)<0?-1:one[0]&255;
         }
       };
-      var bytes=blobs.write(key,input,r.getContentLengthLong());
+      var bytes=files.writeStage(owner,key,input,r.getContentLengthLong());
       return tx.execute(status->{
         files.requireCurrent(owner);
         active(owner,id);
@@ -247,7 +248,7 @@ class Uploads {
     var lease=UUID.randomUUID();
     var key=stage(owner,upload,lease);
     try(var stream=new Segments(id,upload.size())){
-      var stored=blobs.write(key,stream,upload.size());
+      var stored=files.writeStage(owner,key,stream,upload.size());
       return tx.execute(status->{
         active(owner,id);
         if(db.queryForList("SELECT id FROM public.file_uploads WHERE id=? AND lease=? FOR UPDATE",
