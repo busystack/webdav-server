@@ -112,6 +112,14 @@ assert "S256" in metadata["code_challenge_methods_supported"]' "$BUSYSTACK_PUBLI
       tr -d '\r' <edge/headers >edge/normalized
       test "$(grep -icx 'Strict-Transport-Security: max-age=31536000; includeSubDomains' edge/normalized)" = 1
       test "$(grep -icx 'X-Content-Type-Options: nosniff' edge/normalized)" = 1
+      test "$(grep -icx 'Referrer-Policy: no-referrer' edge/normalized)" = 1
+      test "$(grep -iFxc "Content-Security-Policy: default-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'" edge/normalized)" = 1
+    done
+    # Compare the normal chunked and known-length HTTP/1.1 request paths.
+    # Neither request contains credentials or can create a resource.
+    for framing in 'Transfer-Encoding: chunked' 'Content-Length: 2'; do
+      test "$("${probe[@]}" --http1.1 --retry 0 -H "$framing" -H 'Content-Type: application/xml' \
+        --data-binary '  ' -X PROPFIND -o /dev/null -w '%{http_code}' "$origin/team/dav/")" = 401
     done
     test "$("${probe[@]}" -o /dev/null -w '%{http_code}' "$origin/team/actuator/health/readiness")" = 404
     test "$("${probe[@]}" -o /dev/null -w '%{http_code} %{redirect_url}' "$origin/team")" = "308 $origin/team/"

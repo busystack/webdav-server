@@ -3,6 +3,8 @@ error_log /dev/null crit;
 pid /tmp/nginx.pid;
 events { worker_connections 256; }
 http {
+    limit_req_zone $binary_remote_addr zone=webdav_requests:2m rate=30r/s;
+    limit_conn_zone $binary_remote_addr zone=webdav_connections:1m;
     access_log off;
     server_tokens off;
     gzip off;
@@ -13,6 +15,15 @@ http {
     scgi_temp_path /tmp/scgi;
     server {
         listen 127.0.0.1:@@PORT@@ ssl;
+        limit_req zone=webdav_requests burst=120 nodelay;
+        limit_req_status 429;
+        limit_conn webdav_connections 24;
+        limit_conn_status 429;
+        proxy_http_version 1.1;
+        proxy_hide_header Content-Security-Policy;
+        proxy_hide_header Referrer-Policy;
+        add_header Content-Security-Policy "default-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'" always;
+        add_header Referrer-Policy no-referrer always;
         proxy_hide_header Strict-Transport-Security;
         proxy_hide_header X-Content-Type-Options;
         add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
@@ -25,7 +36,6 @@ http {
         proxy_ssl_server_name on;
         proxy_ssl_name localhost;
         proxy_ssl_trusted_certificate /tls/ca.pem;
-        proxy_http_version 1.1;
         proxy_request_buffering off;
         proxy_buffering off;
         proxy_set_header Connection "";
