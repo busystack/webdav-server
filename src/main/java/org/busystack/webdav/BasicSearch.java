@@ -15,7 +15,7 @@ final class BasicSearch {
       "getcontentlength","b.bytes",
       "creationdate","n.born_at",
       "getcontenttype","v.media_type COLLATE \"C\"",
-      "getlastmodified","date_trunc('second',v.created_at)",
+      "getlastmodified","date_trunc('second',GREATEST(v.created_at,n.mapped_at))",
       "getetag","(chr(34) || v.id::text || chr(34)) COLLATE \"C\"");
   private static final Map<String,String> OPS=Map.of("eq","=","lt","<","gt",">","lte","<=","gte",">=","like","LIKE");
   private static final List<String> ORDER=List.of("select","from","where","orderby","limit");
@@ -29,7 +29,12 @@ final class BasicSearch {
   private int expressions;
 
   private static DavException invalid(){return new DavException(422,null);}
+  private static void structural(Element node){
+    if(!scalarText(node).isBlank())throw invalid();
+  }
+
   private static Element single(Element node){
+    structural(node);
     var children=children(node);
     if(children.size()!=1)throw invalid();
     return children.getFirst();
@@ -38,7 +43,7 @@ final class BasicSearch {
   private static String field(Element element){
     if(!is(element,DAV,"prop"))throw invalid();
     var item=single(element);
-    if(!children(item).isEmpty())throw invalid();
+    if(!children(item).isEmpty()||!scalarText(item).isBlank())throw invalid();
     var key=name(item);
     if(!DAV.equals(key.getNamespaceURI())||!FIELDS.containsKey(key.getLocalPart()))throw invalid();
     return key.getLocalPart();
@@ -49,8 +54,10 @@ final class BasicSearch {
     if(!schema&&!is(request,DAV,"searchrequest"))throw new DavException(400,null);
     var query=single(request);
     if(!is(query,DAV,"basicsearch"))throw new DavException(403,d("search-grammar-supported"));
+    structural(query);
     int last=-1;
     for(var part:children(query)){
+      structural(part);
       int current=ORDER.indexOf(part.getLocalName());
       if(!DAV.equals(part.getNamespaceURI())||current<=last||schema&&current!=1)throw invalid();
       last=current;
@@ -58,7 +65,9 @@ final class BasicSearch {
     var from=required(query,DAV,"from");
     if(children(from).size()>1)throw new DavException(403,d("search-multiple-scope-supported"));
     var source=required(from,DAV,"scope");
-    if(children(source).size()!=2||!is(children(source).getFirst(),DAV,"href"))
+    structural(source);
+    if(children(source).size()!=2||!is(children(source).getFirst(),DAV,"href")
+        ||children(source).stream().anyMatch(e->!children(e).isEmpty()))
       throw new DavException(403,d("search-scope-valid"));
     var href=scalarText(required(source,DAV,"href"));
     try{
@@ -74,6 +83,8 @@ final class BasicSearch {
     if(!schema){
       if(selection==null)throw invalid();
       var value=single(selection);
+      structural(value);
+      if(children(value).stream().anyMatch(e->!scalarText(e).isBlank()))throw invalid();
       if(!is(value,DAV,"prop")&&!is(value,DAV,"allprop"))throw invalid();
     }
     var where=child(query,DAV,"where");
@@ -83,10 +94,12 @@ final class BasicSearch {
     if(sort!=null){
       if(children(sort).isEmpty()||children(sort).size()>12)throw invalid();
       for(var order:children(sort)){
+        structural(order);
         var parts=children(order);
         if(!is(order,DAV,"order")||parts.isEmpty()||parts.size()>2)throw invalid();
         sensitive(order);
         boolean desc=parts.size()==2&&is(parts.getLast(),DAV,"descending");
+        if(parts.size()==2)structural(parts.getLast());
         if(!desc&&parts.size()==2&&!is(parts.getLast(),DAV,"ascending"))throw invalid();
         keys.add(FIELDS.get(field(parts.getFirst()))+(desc?" DESC NULLS LAST":" ASC NULLS FIRST"));
       }
@@ -98,7 +111,7 @@ final class BasicSearch {
     if(maximum!=null){
       var count=single(maximum);
       String digits=scalarText(count);
-      if(!is(count,DAV,"nresults")||!digits.matches("[0-9]+"))throw invalid();
+      if(!children(count).isEmpty()||!is(count,DAV,"nresults")||!digits.matches("[0-9]+"))throw invalid();
       selected=0;
       for(int i=0;i<digits.length();i++)selected=Math.min(500,selected*10+digits.charAt(i)-'0');
     }
@@ -111,6 +124,7 @@ final class BasicSearch {
 
   private String condition(Element op,int level){
     if(level>24||++expressions>128||!DAV.equals(op.getNamespaceURI()))throw invalid();
+    structural(op);
     String name=op.getLocalName();
     var args=children(op);
     if(name.equals("is-collection")&&args.isEmpty())return "n.folder";

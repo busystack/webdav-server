@@ -46,7 +46,7 @@ class FileTree {
   }
 
   private static final String SELECT="""
-      SELECT n.*,v.created_at,v.media_type,v.object_id,b.bytes
+      SELECT n.*,GREATEST(v.created_at,n.mapped_at) AS created_at,v.media_type,v.object_id,b.bytes
       FROM public.file_nodes n LEFT JOIN public.file_versions v ON v.id=n.current_version
       LEFT JOIN public.file_objects b ON b.id=v.object_id WHERE n.deleted_at IS NULL AND
       """;
@@ -122,13 +122,17 @@ class FileTree {
       throw new DavException(403,null);
   }
 
-  private Node root(UUID user) {
+  void lockCurrent(UUID user) {
     // Take both account locks in a fixed order, including for reciprocal shares.
     // The body stream runs between transactions and holds neither lock.
     UUID actor=access.user(user);
     if(db.queryForList("SELECT id FROM public.accounts WHERE id IN (?,?) AND enabled ORDER BY id FOR UPDATE",
         UUID.class,user,actor).size()!=(actor.equals(user)?1:2))throw new DavException(403,null);
     requireCurrent(user);
+  }
+
+  private Node root(UUID user) {
+    lockCurrent(user);
     if(access.anchor()!=null){
       access.check(user);
       return db.queryForObject(SELECT+" n.owner_id=? AND n.id=?",this::row,user,access.anchor());
@@ -253,6 +257,8 @@ class FileTree {
   }
 
   Publication put(UUID owner,List<String> path,HttpServletRequest r)throws IOException {
+    if(r.getHeader("Content-Range")!=null||Collections.list(r.getHeaders("Content-Type")).size()>1)
+      throw new DavException(400,null);
     long length=r.getContentLengthLong();
     Ticket ticket=tx.execute(t->prepare(owner,path,r,Math.max(0,length),true));
     try{
@@ -317,10 +323,11 @@ class FileTree {
     var revision=db.queryForObject("UPDATE public.file_nodes SET revision=revision+1 WHERE id=? RETURNING revision",
         Long.class,parent.id());
     db.update("""
-        INSERT INTO public.file_changes(parent_id,revision,name,node_id,version_id,dead,folder_revision)
+        INSERT INTO public.file_changes(parent_id,revision,name,node_id,version_id,dead,folder_revision,mapped_at)
         VALUES (?,?,?,?,?,(SELECT dead FROM public.file_nodes WHERE id=?),
-            (SELECT revision FROM public.file_nodes WHERE id=? AND folder))
-        """,parent.id(),revision,name,node,version,node,node);
+            (SELECT revision FROM public.file_nodes WHERE id=? AND folder),
+            (SELECT mapped_at FROM public.file_nodes WHERE id=?))
+        """,parent.id(),revision,name,node,version,node,node,node);
   }
 
   void abandon(UUID key) {
@@ -561,6 +568,7 @@ class FileTree {
         releaseTreeLocks(node);
         db.update("UPDATE public.file_nodes SET parent_id=?,name=? WHERE id=?",
             target.parent().id(),target.name(),node.id());
+        remap(node);
         change(from.parent(),from.name(),null,null);
         change(target.parent(),target.name(),node.id(),node.version());
       }else{
@@ -568,6 +576,18 @@ class FileTree {
       }
       return target.node()==null;
     });
+  }
+
+  // RFC 4918 §8.8 defines Last-Modified per URL. A file moved over a newer
+  // destination must not inherit an older validator. Retain immutable version
+  // dates, and make each changed child's new mapping visible to sync readers.
+  private void remap(Node node){
+    if(node.folder()){
+      for(var child:childrenOf(node)){
+        remap(child);
+        if(!child.folder())change(node,child.name(),child.id(),child.version());
+      }
+    }else db.update("UPDATE public.file_nodes SET mapped_at=clock_timestamp() WHERE id=?",node.id());
   }
 
   private void verifyDepth(Node source,List<String> path,boolean transfer){
@@ -759,7 +779,8 @@ class FileTree {
         UUID.class,folder,revision);
     UUID id=ids.isEmpty()?db.queryForObject("""
         INSERT INTO public.file_checkpoints(owner_id,folder_id,revision)
-        SELECT owner_id,id,? FROM public.file_nodes WHERE id=? RETURNING id
+        SELECT owner_id,id,? FROM public.file_nodes WHERE id=?
+        ON CONFLICT(folder_id,revision) DO UPDATE SET revision=EXCLUDED.revision RETURNING id
         """,UUID.class,revision,folder):ids.getFirst();
     return access.external(CHECKPOINT+id);
   }
@@ -809,7 +830,7 @@ class FileTree {
               ORDER BY p.revision DESC LIMIT 1
             ) END AS removed_folder,
             COALESCE(c.folder_revision,0) AS revision,c.version_id AS current_version,c.dead,n.born_at,
-            v.created_at,v.media_type,v.object_id,COALESCE(b.bytes,v.purged_bytes) AS bytes
+            GREATEST(v.created_at,c.mapped_at) AS created_at,v.media_type,v.object_id,COALESCE(b.bytes,v.purged_bytes) AS bytes
           FROM public.file_changes c LEFT JOIN public.file_nodes n ON n.id=c.node_id
           LEFT JOIN public.file_versions v ON v.id=c.version_id
           LEFT JOIN public.file_objects b ON b.id=v.object_id
@@ -925,7 +946,10 @@ class FileTree {
       db.update("UPDATE public.file_nodes SET deleted_at=NULL WHERE id=?",id);
       var restored=lookup(root,path);
       verifyDepth(restored.node(),path,false);
-      if(deleted.folder())change(target.parent(),target.name(),id,null);
+      if(deleted.folder()){
+        remap(restored.node());
+        change(target.parent(),target.name(),id,null);
+      }
       else restoreVersion(owner,restored,restored.node().version());
       return href(path,deleted.folder());
     });
@@ -984,7 +1008,7 @@ class FileTree {
               FROM public.file_nodes n JOIN scope s ON n.parent_id=s.id
               WHERE n.owner_id=? AND n.deleted_at IS NULL AND s.level<?
           )
-          SELECT n.*,s.parts,v.created_at,v.media_type,v.object_id,b.bytes
+          SELECT n.*,s.parts,GREATEST(v.created_at,n.mapped_at) AS created_at,v.media_type,v.object_id,b.bytes
           FROM scope s JOIN public.file_nodes n ON s.id=n.id
           LEFT JOIN public.file_versions v ON v.id=n.current_version
           LEFT JOIN public.file_objects b ON b.id=v.object_id

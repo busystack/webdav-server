@@ -21,8 +21,11 @@ class FilesController {
   private final FileAccess access;
   private final FileTree tree;
   private final BlobStore blobs;
+  private final DownloadScanner scanner;
 
-  FilesController(FileTree tree,BlobStore blobs,FileAccess access){this.access=access;this.tree=tree;this.blobs=blobs;}
+  FilesController(FileTree tree,BlobStore blobs,FileAccess access,DownloadScanner scanner){
+    this.access=access;this.tree=tree;this.blobs=blobs;this.scanner=scanner;
+  }
 
   @RequestMapping(value="/api/v1/principals/**",method=org.springframework.web.bind.annotation.RequestMethod.OPTIONS)
   void principalOptions(HttpServletRequest request,HttpServletResponse response,Authentication auth)throws IOException {
@@ -352,6 +355,7 @@ class FilesController {
     response.setHeader("Content-Disposition","attachment; filename=\"download.bin\"");
     if(HttpConditions.notModified(request,node.etag(),modified)){response.setStatus(304);return;}
     long start=0,count=node.length();
+    String selectedRange=null;
     boolean head=request.getMethod().equals("HEAD");
     var range=request.getHeader("Range");
     var gate=request.getHeader("If-Range");
@@ -367,12 +371,22 @@ class FilesController {
         start=pair[0].isEmpty()?Math.max(0,count-position(pair[1])):position(pair[0]);
         long end=pair[0].isEmpty()||pair[1].isEmpty()?count-1:Math.min(count-1,position(pair[1]));
         if(start<0||start>end||start>=count)throw new NumberFormatException();
-        response.setStatus(206);
-        response.setHeader("Content-Range","bytes "+start+"-"+end+"/"+count);
+        selectedRange="bytes "+start+"-"+end+"/"+count;
         count=end-start+1;
       }catch(NumberFormatException invalid){
         response.setStatus(416);response.setHeader("Content-Range","bytes */"+count);return;
       }
+    }
+    if(!head){
+      try{scanner.verify(blobs,node.blob(),node.length());}
+      catch(DavException blocked){
+        response.setHeader("Cache-Control","no-store");
+        throw blocked;
+      }
+    }
+    if(selectedRange!=null){
+      response.setStatus(206);
+      response.setHeader("Content-Range",selectedRange);
     }
     response.setContentType(node.type());
     response.setContentLengthLong(count);
@@ -430,7 +444,7 @@ class FilesController {
           case "getetag" -> text(values,key,node.etag());
           case "getcontentlength" -> text(values,key,Long.toString(node.length()));
           case "getcontenttype" -> text(values,key,node.type());
-          case "getlastmodified" -> text(values,key,HttpDateValues.format(node.modified()));
+          case "getlastmodified" -> text(values,key,HttpDateValues.format(ModificationDates.effective(node.modified(),Instant.now())));
           case "quota-used-bytes" -> text(values,key,Long.toString(quota.used()+quota.reserved()));
           case "quota-available-bytes" -> text(values,key,Long.toString(quota.maximum()-quota.used()-quota.reserved()));
           case "supportedlock" -> {

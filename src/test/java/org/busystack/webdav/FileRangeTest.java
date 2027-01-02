@@ -26,7 +26,7 @@ class FileRangeTest {
     public InputStream open(UUID key){throw new AssertionError();}
     public void remove(UUID key){throw new AssertionError();}
     public void read(UUID key,long start,long count,OutputStream out){reads.add(new Read(key,start,count));}
-  },null);
+  },null,new DownloadScanner(false,"",1,1));
 
   private MockHttpServletResponse request(String method,String range,String... headers)throws IOException{
     var request=new MockHttpServletRequest(method,"/dav/file");

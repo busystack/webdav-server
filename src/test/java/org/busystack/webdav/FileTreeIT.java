@@ -128,6 +128,12 @@ class FileTreeIT {
   void writeAggregateIsCompleteAndOnlyConcreteGrantsAuthorizeWrites()throws Exception{
     assertThat(sendAs("MKCOL","/roles/","",aliceAuth).statusCode()).isEqualTo(201);
     assertThat(sendAs("PUT","/roles/file","original",aliceAuth).statusCode()).isEqualTo(201);
+    var id=jdbc.queryForObject("SELECT id FROM public.file_nodes WHERE owner_id=? AND name='roles'",UUID.class,alice);
+    assertThat(shared("GET","/"+id+"/file","").statusCode()).isEqualTo(404);
+    jdbc.update("UPDATE public.accounts SET administrator=true WHERE id=?",bob);
+    assertThat(shared("GET","/"+id+"/file","").statusCode()).isEqualTo(404);
+    assertThat(shared("ACL","/"+id+"/","<acl xmlns='DAV:'/>").statusCode()).isEqualTo(404);
+    jdbc.update("UPDATE public.accounts SET administrator=false WHERE id=?",bob);
     var mount=grantFolder("roles",true);
     String ask="<propfind xmlns='DAV:'><prop><supported-privilege-set/><acl-restrictions/>"
         +"<acl/><inherited-acl-set/></prop></propfind>";
@@ -483,6 +489,11 @@ class FileTreeIT {
     assertThat(sendAs("MKCOL","/docs/","",aliceAuth).statusCode()).isEqualTo(201);
     assertThat(sendAs("PUT","/docs/item","old",aliceAuth).statusCode()).isEqualTo(201);
     var mount=grantFolder("docs",false);
+    assertThat(sendAs("PUT","/docs/item","partial",aliceAuth,"Content-Range","bytes 0-6/8")
+        .statusCode()).isEqualTo(400);
+    assertThat(sendAs("PUT","/docs/new","partial",aliceAuth,"Content-Range","bytes 0-6/8")
+        .statusCode()).isEqualTo(400);
+    assertThat(sendAs("GET","/docs/new","",aliceAuth).statusCode()).isEqualTo(404);
     for(var method:List.of("GET","HEAD","OPTIONS","COPY","MOVE","DELETE","UNLOCK")){
       assertThat(sendAs(method,"/docs/item","unexpected",aliceAuth,"Destination","/team/dav/copy")
           .statusCode()).as(method).isEqualTo(415);
@@ -509,7 +520,11 @@ class FileTreeIT {
   @Test
   void typedXmlRequestsRejectMixedProtocolTextAndHonorCharsetAndExtensions()throws Exception{
     var path="/typed";
-    assertThat(sendAs("PUT",path,"abc",aliceAuth).statusCode()).isEqualTo(201);
+    String media="text/plain;charset=UTF-8";
+    assertThat(sendAs("PUT",path,"abc",aliceAuth,"Content-Type",media).statusCode()).isEqualTo(201);
+    assertThat(sendAs("GET",path,"",aliceAuth).headers().firstValue("Content-Type")).contains(media);
+    assertThat(sendAs("PROPFIND",path,"<propfind xmlns='DAV:'><prop><getcontenttype/></prop></propfind>",
+        aliceAuth,"Depth","0").body()).contains(">"+media+"<");
     for(String bad:List.of("text<allprop/>","<prop>text<getetag/></prop>",
         "<allprop>text</allprop>","<propname>text</propname>",
         "<allprop/><include><owner>value</owner></include>")){
@@ -705,6 +720,128 @@ class FileTreeIT {
     var location=response.headers().firstValue("Location").orElseThrow();
     assertThat(location).startsWith("https://calendar.example/team/api/v1/uploads/");
     return location.substring(location.lastIndexOf('/'));
+  }
+
+  @Autowired Uploads uploads;
+
+  @Test
+  void interruptedPostgresCommitPreservesOldBytesHistoryAndIndependentReservations()throws Exception{
+    var prior=sendAs("PUT","/committed","before",aliceAuth);
+    String tag=prior.headers().firstValue("ETag").orElseThrow();
+    var unrelated=upload("unrelated",129);
+    var checkpoint=token(sendAs("REPORT","/",syncQuery("",false),aliceAuth).body());
+    UUID parent=jdbc.queryForObject("SELECT id FROM public.file_nodes WHERE owner_id=? AND parent_id IS NULL",
+        UUID.class,alice);
+    // The test database is private. Kill only this test's own publication backend,
+    // after immutable publication and all SQL effects, at the deferred-trigger boundary.
+    jdbc.execute("""
+        CREATE FUNCTION public.interrupted_version() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+          PERFORM pg_terminate_backend(pg_backend_pid());
+          RETURN NULL;
+        END $$
+        """);
+    try{
+      jdbc.execute("""
+          CREATE CONSTRAINT TRIGGER stop_publication AFTER INSERT ON public.file_changes
+          DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (NEW.parent_id='%s'::uuid)
+          EXECUTE FUNCTION public.interrupted_version()
+          """.formatted(parent));
+      var stopped=sendAs("PUT","/committed","never visible",aliceAuth,"If-Match",tag);
+      assertThat(stopped.statusCode()).isBetween(500,599);
+      assertThat(stopped.body()).doesNotContain("PSQLException","file_changes","pg_terminate_backend");
+    }finally{
+      jdbc.execute("DROP FUNCTION public.interrupted_version() CASCADE");
+    }
+    var read=sendAs("GET","/committed","",aliceAuth);
+    assertThat(read.body()).isEqualTo("before");
+    assertThat(read.headers().firstValue("ETag")).contains(tag);
+    assertThat(jdbc.queryForObject("SELECT count(*) FROM public.file_versions WHERE owner_id=?",Integer.class,alice))
+        .isOne();
+    assertThat(token(sendAs("REPORT","/",syncQuery(checkpoint,false),aliceAuth).body())).isEqualTo(checkpoint);
+    service.cleanup();
+    assertThat(jdbc.queryForObject("SELECT used=6 AND reserved=129 FROM public.file_quota WHERE owner_id=?",
+        Boolean.class,alice)).isTrue();
+    assertThat(api("HEAD",unrelated,"").headers().firstValue("Upload-Offset")).contains("0");
+    assertThat(sendAs("PUT","/committed","after",aliceAuth,"If-Match",tag).statusCode()).isEqualTo(204);
+    assertThat(api("DELETE",unrelated,"").statusCode()).isEqualTo(204);
+    assertThat(jdbc.queryForObject("SELECT used=11 AND reserved=0 FROM public.file_quota WHERE owner_id=?",
+        Boolean.class,alice)).isTrue();
+  }
+
+  @Test
+  void acknowledgedSegmentSurvivesLostCommitReplyAndRetry()throws Exception{
+    String session=upload("joined",6);
+    UUID id=UUID.fromString(session.substring(1));
+    assertThat(api("PATCH",session,"abc","Upload-Offset","0").statusCode()).isEqualTo(204);
+    UUID segment=jdbc.queryForObject("SELECT object_id FROM public.file_segments WHERE upload_id=?",
+        UUID.class,id);
+    // Replay exactly the compensation path following a lost COMMIT response.
+    // The segment, not the caller's impression of success, determines the outcome.
+    uploads.failed(id,segment,UUID.randomUUID());
+    service.cleanup();
+    assertThat(api("HEAD",session,"").headers().firstValue("Upload-Offset")).contains("3");
+    assertThat(api("PATCH",session,"dup","Upload-Offset","0").statusCode()).isEqualTo(409);
+    assertThat(api("PATCH",session,"def","Upload-Offset","3").statusCode()).isEqualTo(204);
+    assertThat(api("POST",session+"/publish","").statusCode()).isEqualTo(201);
+    assertThat(sendAs("GET","/joined","",aliceAuth).body()).isEqualTo("abcdef");
+    service.cleanup();
+    assertThat(jdbc.queryForObject("SELECT count(*) FROM public.file_objects WHERE owner_id=? AND state<>'PUBLISHED'",
+        Integer.class,alice)).isZero();
+    assertThat(jdbc.queryForObject("SELECT used=6 AND reserved=0 FROM public.file_quota WHERE owner_id=?",
+        Boolean.class,alice)).isTrue();
+  }
+
+  @Test
+  void readLeaseProtectsPurgedContentAndCleanupReplaysAfterPhysicalRemoval()throws Exception{
+    assertThat(sendAs("PUT","/retained","committed",aliceAuth).statusCode()).isEqualTo(201);
+    UUID object=jdbc.queryForObject("SELECT id FROM public.file_objects WHERE owner_id=?",UUID.class,alice);
+    UUID node=jdbc.queryForObject("SELECT node_id FROM public.file_versions WHERE owner_id=?",UUID.class,alice);
+    UUID lease=jdbc.queryForObject("INSERT INTO public.file_downloads(object_id) VALUES (?) RETURNING id",
+        UUID.class,object);
+    assertThat(sendAs("DELETE","/retained","",aliceAuth).statusCode()).isEqualTo(204);
+    assertThat(retention("DELETE","/trash/"+node).statusCode()).isEqualTo(204);
+    service.cleanup();
+    try(var data=storage.open(object)){
+      assertThat(data.readAllBytes()).isEqualTo("committed".getBytes(StandardCharsets.US_ASCII));
+    }
+    jdbc.update("UPDATE public.file_downloads SET expires_at=now()-interval '1 minute' WHERE id=?",lease);
+    // A collector lost its storage response before deleting its database marker.
+    storage.remove(object);
+    service.cleanup();
+    service.cleanup();
+    assertThat(jdbc.queryForObject("SELECT count(*) FROM public.file_objects WHERE owner_id=?",Integer.class,alice))
+        .isZero();
+    assertThat(jdbc.queryForObject("SELECT used=0 AND reserved=0 FROM public.file_quota WHERE owner_id=?",
+        Boolean.class,alice)).isTrue();
+    org.assertj.core.api.Assertions.assertThatThrownBy(()->storage.open(object).close())
+        .isInstanceOfAny(java.io.IOException.class,software.amazon.awssdk.services.s3.model.NoSuchKeyException.class);
+  }
+
+  @Test
+  void namespaceReplacementRefreshesDatesWithoutChangingStoredRevisionHistory()throws Exception{
+    for(var folder:List.of("/from/","/to/")){
+      assertThat(sendAs("MKCOL",folder,"",aliceAuth).statusCode()).isEqualTo(201);
+      assertThat(sendAs("PUT",folder+"leaf",folder,aliceAuth).statusCode()).isEqualTo(201);
+    }
+    jdbc.update("""
+        UPDATE public.file_versions v SET created_at=CASE n.name WHEN 'from' THEN timestamptz '2025-01-01'
+          ELSE timestamptz '2025-01-02' END FROM public.file_nodes f JOIN public.file_nodes n ON n.id=f.parent_id
+        WHERE v.node_id=f.id AND f.owner_id=?
+        """,alice);
+    String date=sendAs("HEAD","/to/leaf","",aliceAuth).headers().firstValue("Last-Modified").orElseThrow();
+    var move=sendAs("MOVE","/from/","",aliceAuth,"Destination","/team/dav/to/");
+    assertThat(move.statusCode()).isEqualTo(204);
+    var read=sendAs("GET","/to/leaf","",aliceAuth,"If-Modified-Since",date);
+    assertThat(read.statusCode()).isEqualTo(200);
+    assertThat(read.body()).isEqualTo("/from/");
+    var now=read.headers().firstValue("Last-Modified").orElseThrow();
+    assertThat(now).isNotEqualTo(date);
+    assertThat(jdbc.queryForObject("SELECT count(*) FROM public.file_versions WHERE owner_id=? AND created_at<'2025-01-03'",
+        Integer.class,alice)).isEqualTo(2);
+    var report=syncQuery("",false).replace("<getetag/>","<getlastmodified/>");
+    assertThat(sendAs("REPORT","/to/",report,aliceAuth).body()).contains(now);
+    assertThat(sendAs("PROPFIND","/to/leaf","",aliceAuth,"Depth","0").body()).contains(now);
   }
 
   @Autowired BlobStore storage;
@@ -1010,6 +1147,47 @@ class FileTreeIT {
         .contains("/small").doesNotContain("/inside/large","hidden","507 Insufficient Storage");
     assertThat(sendAs("SEARCH","/",search.replace("is-collection","unknown"),aliceAuth)
         .statusCode()).isEqualTo(422);
+  }
+
+  @Test
+  void aclReportsAndTransfersRespectVisibilityAndLockOwnership()throws Exception{
+    assertThat(sendAs("MKCOL","/coll/","",aliceAuth).statusCode()).isEqualTo(201);
+    assertThat(sendAs("PUT","/coll/leaf","visible",aliceAuth).statusCode()).isEqualTo(201);
+    String mount=grantFolder("coll",true);
+    var query="<acl-principal-prop-set xmlns='DAV:'><prop><displayname/></prop></acl-principal-prop-set>";
+    var view=shared("REPORT",mount+"leaf",query,"Depth","0");
+    assertThat(view.statusCode()).isEqualTo(207);
+    assertThat(view.body()).contains("Alice &amp; Calendar","Bob Tasks",alice.toString(),bob.toString());
+    assertThat(shared("REPORT",mount,query,"Depth","1").statusCode()).isEqualTo(400);
+    String schema="<principal-search-property-set xmlns='DAV:'/>";
+    var properties=sendAs("REPORT","/coll/leaf",schema,aliceAuth,"Depth","0");
+    assertThat(properties.statusCode()).isEqualTo(200);
+    assertThat(properties.body()).contains("displayname","description","xml:lang");
+    assertThat(sendAs("REPORT","/coll/",schema,aliceAuth,"Depth","1").statusCode()).isEqualTo(400);
+    String held=shared("LOCK",mount,LOCK_INFO).headers().firstValue("Lock-Token").orElseThrow();
+    String empty="<acl xmlns='DAV:'/>";
+    assertThat(sendAs("ACL","/coll/",empty,aliceAuth,"If","("+held+")").statusCode()).isEqualTo(423);
+    assertThat(shared("UNLOCK",mount,"","Lock-Token",held).statusCode()).isEqualTo(204);
+    for(String method:List.of("COPY","MOVE")){
+      String path="/"+method.toLowerCase(java.util.Locale.ROOT)+"/";
+      var transfer=sendAs(method,"/coll/","",aliceAuth,"Destination","/team/dav"+path);
+      assertThat(transfer.statusCode()).isEqualTo(201);
+      var result=sendAs("REPORT",path,query,aliceAuth);
+      assertThat(result.statusCode()).isEqualTo(207);
+      assertThat(result.body()).contains("Alice &amp; Calendar");
+      assertThat(result.body().contains("Bob Tasks")).isEqualTo(method.equals("MOVE"));
+    }
+    assertThat(shared("GET",mount+"leaf","").body()).isEqualTo("visible");
+    assertThat(sendAs("ACL","/move/leaf",empty,aliceAuth).statusCode()).isEqualTo(405);
+    jdbc.update("UPDATE public.accounts SET enabled=false WHERE id=?",bob);
+    var disabled=sendAs("REPORT","/move/",query,aliceAuth);
+    assertThat(disabled.statusCode()).isEqualTo(207);
+    assertThat(disabled.body()).contains("404 Not Found",bob.toString(),"Alice &amp; Calendar")
+        .doesNotContain("Bob Tasks");
+    String unsupported=syncQuery("",false).replace(">1</sync-level>",">infinite</sync-level>");
+    assertThat(sendAs("REPORT","/move/",unsupported,aliceAuth).body()).contains("sync-traversal-supported");
+    assertThat(sendAs("REPORT","/move/",syncQuery("",false),aliceAuth,"Depth","1").statusCode())
+        .isEqualTo(400);
   }
 
   @Test
@@ -1332,7 +1510,9 @@ class FileTreeIT {
     assertThat(sendAs("SEARCH",folder,template.formatted(literal),aliceAuth).body()).contains("/logic/one");
     assertThat(sendAs("SEARCH",folder,template.formatted(literal.replace(" A ","A")),aliceAuth).body())
         .doesNotContain("/logic/one");
-    for(String invalid:List.of("<contains>abc</contains>",literal.replace("<eq>","<eq caseless='yes'>"),
+    for(String invalid:List.of("<is-collection>yes</is-collection>","text"+compare,
+        compare.replace("<getcontentlength/>","<getcontentlength>1</getcontentlength>"),
+        "<contains>abc</contains>",literal.replace("<eq>","<eq caseless='yes'>"),
         compare.replace("literal","typed-literal"),compare.replace(">1</literal>",">-1</literal>"))){
       assertThat(sendAs("SEARCH",folder,template.formatted(invalid),aliceAuth).statusCode()).isEqualTo(422);
     }

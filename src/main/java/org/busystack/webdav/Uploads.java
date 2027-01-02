@@ -104,10 +104,14 @@ class Uploads {
     boolean publish=r.getRequestURI().endsWith("/publish");
     response.setHeader("Cache-Control","no-store");
     try{
+      if(Collections.list(r.getHeaders("X-HTTP-Method-Override")).size()>1)throw new DavException(400,null);
       var method=Objects.requireNonNullElse(r.getHeader("X-HTTP-Method-Override"),r.getMethod());
       if(!r.getMethod().equals("POST")&&!method.equals(r.getMethod()))throw new DavException(400,null);
+      String allowed=publish?"OPTIONS, POST":id==null?"OPTIONS, POST":"OPTIONS, HEAD, PATCH, DELETE";
+      if(!method.equals("PATCH")&&(r.getContentLengthLong()>0||r.getInputStream().read()!=-1))
+        throw new DavException(415,null);
       if(method.equals("OPTIONS")){
-        response.setHeader("Allow",publish?"OPTIONS, POST":id==null?"OPTIONS, POST":"OPTIONS, HEAD, PATCH, DELETE");
+        response.setHeader("Allow",allowed);
         if(!publish){
           response.setHeader("Tus-Version",TUS);
           response.setHeader("Tus-Extension","creation,expiration,termination");
@@ -116,22 +120,25 @@ class Uploads {
       }
       if(!publish){
         response.setHeader("Tus-Resumable",TUS);
-        if(!TUS.equals(r.getHeader("Tus-Resumable"))){
+        if(!Collections.list(r.getHeaders("Tus-Resumable")).equals(List.of(TUS))){
           response.setHeader("Tus-Version",TUS);throw new DavException(412,null);
         }
       }
+      if(method.equals("POST")!=(id==null||publish)
+          ||!Set.of("POST","HEAD","PATCH","DELETE").contains(method)){
+        response.setHeader("Allow",allowed);
+        throw new DavException(405,null);
+      }
       if(id==null){
-        if(!method.equals("POST"))throw new DavException(405,null);
         var upload=create(owner,r);
         response.setHeader("Location",deployment.publicBaseUrl()+"/api/v1/uploads/"+upload.ticket().object());
         response.setHeader("Upload-Expires",HttpDateValues.format(upload.expiry()));
         response.setStatus(201);return;
       }
       UUID key;
-      try{key=UUID.fromString(id);}
+      try{key=UUID.fromString(id);if(!key.toString().equals(id))throw new IllegalArgumentException();}
       catch(IllegalArgumentException invalid){throw new DavException(404,null);}
       if(publish){
-        if(!method.equals("POST"))throw new DavException(405,null);
         var result=publish(owner,key,r);
         response.setHeader("ETag",result.tag());
         response.setStatus(result.created()?201:204);return;
@@ -170,7 +177,7 @@ class Uploads {
   }
 
   private void claim(UUID owner,UUID id,long offset,UUID lease){
-    files.requireCurrent(owner);
+    files.lockCurrent(owner);
     if(db.update("""
         UPDATE public.file_uploads SET lease=?,lease_until=clock_timestamp()+interval '15 minutes'
         WHERE id=? AND owner_id=? AND received=? AND (lease IS NULL OR lease_until<=clock_timestamp())
@@ -199,9 +206,14 @@ class Uploads {
     });
   }
 
-  private void failed(UUID id,UUID key,UUID lease){
+  void failed(UUID id,UUID key,UUID lease){
     tx.executeWithoutResult(status->{
-      files.abandon(key);
+      // A connection can fail after PostgreSQL commits the new offset. Wait
+      // for any in-flight commit on this upload, then check its durable segment
+      // in a new statement before reclaiming the immutable key.
+      db.queryForList("SELECT id FROM public.file_uploads WHERE id=? FOR UPDATE",UUID.class,id);
+      if(!db.queryForObject("SELECT EXISTS(SELECT FROM public.file_segments WHERE object_id=?)",
+          Boolean.class,key))files.abandon(key);
       db.update("UPDATE public.file_uploads SET lease=NULL,lease_until=NULL WHERE id=? AND lease=?",id,lease);
     });
   }
@@ -225,7 +237,7 @@ class Uploads {
       };
       var bytes=files.writeStage(owner,key,input,r.getContentLengthLong());
       return tx.execute(status->{
-        files.requireCurrent(owner);
+        files.lockCurrent(owner);
         active(owner,id);
         long offset=upload.offset()+bytes.bytes();
         if(db.update("""
@@ -250,6 +262,7 @@ class Uploads {
     try(var stream=new Segments(id,upload.size())){
       var stored=files.writeStage(owner,key,stream,upload.size());
       return tx.execute(status->{
+        files.lockCurrent(owner);
         active(owner,id);
         if(db.queryForList("SELECT id FROM public.file_uploads WHERE id=? AND lease=? FOR UPDATE",
             UUID.class,id,lease).isEmpty())throw new DavException(409,null);

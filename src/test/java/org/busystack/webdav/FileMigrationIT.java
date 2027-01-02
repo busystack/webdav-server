@@ -35,7 +35,7 @@ class FileMigrationIT {
     sql.update("INSERT INTO public.accounts(id,username,display_name) VALUES (?,'owner','Old owner')",account);
     sql.update("INSERT INTO public.file_nodes(id,owner_id,folder,name) VALUES (?,?,true,'')",root,account);
     String history = "SELECT version,checksum FROM webdav_migrations.flyway_schema_history "
-        + "WHERE version IS NOT NULL AND version NOT IN ('8','9') ORDER BY installed_rank";
+        + "WHERE version IS NOT NULL AND version NOT IN ('8','9','10') ORDER BY installed_rank";
     var checksums = sql.queryForList(history);
     assertThat(checksums).hasSize(7);
 
@@ -67,7 +67,7 @@ class FileMigrationIT {
     latest.validate();
     assertThat(sql.queryForObject(read,java.sql.Timestamp.class,child).toInstant()).isEqualTo(created);
     assertThat(sql.queryForObject("""
-        SELECT count(*) FROM webdav_migrations.flyway_schema_history WHERE version IN ('8','9') AND success
-        """,Integer.class)).isEqualTo(2);
+        SELECT count(*) FROM webdav_migrations.flyway_schema_history WHERE version IN ('8','9','10') AND success
+        """,Integer.class)).isEqualTo(3);
   }
 }
