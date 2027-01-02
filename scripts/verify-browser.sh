@@ -155,7 +155,7 @@ scenario(){
   docker run --network host --rm --add-host idp.identity.test:127.0.0.1 \
     -v "$dir/fixture:/fixture:ro" -v "$dir/handoff:/handoff" \
     -e BUSYSTACK_BROWSER_CA_FILE=/fixture/ca.pem -e NODE_EXTRA_CA_CERTS=/fixture/ca.pem \
-    -e BUSYSTACK_BROWSER_URL="$BUSYSTACK_PUBLIC_BASE_URL" -e SCENARIO="$1" "$browser"
+    -e BUSYSTACK_BROWSER_URL="$BUSYSTACK_PUBLIC_BASE_URL" -e SCENARIO="$1" -e PUBLICATION_TEST="$mode" "$browser"
 }
 start_service(){
   tls_start --no-deps
@@ -170,6 +170,10 @@ sql(){
 before=$(sql "SELECT id FROM public.accounts WHERE username='link-me'")
 test -n "$before"
 scenario federation
+if [[ $mode == direct ]]; then
+  docker run --rm -v "$dir/handoff:/handoff:ro" --entrypoint cat "$browser" /handoff/writer.json |
+    python3 "$source_root/qualification/storage/freshness.py"
+fi
 test "$(sql "SELECT a.id FROM public.accounts a JOIN public.external_identities e ON e.account_id=a.id WHERE a.username='link-me' AND a.password_hash IS NULL AND e.source='LINKED'")" = "$before"
 test "$(sql "SELECT count(*) FROM public.accounts a JOIN public.external_identities e ON e.account_id=a.id WHERE a.username='federated-browser' AND NOT a.administrator AND e.source='ALLOWLIST'")" = 1
 docker compose stop application upstream

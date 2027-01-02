@@ -115,6 +115,15 @@ async function federated() {
   await resourceLifecycle(basic,digest);
   await revoke('Browser Digest');
   assert.equal(dav(digest,true).status,401);
+  if(process.env.PUBLICATION_TEST==='direct'){
+    const activeDigest=await issue(true);
+    const bearer=await authorizeNativeClient(basic,activeDigest,true);
+    const owner=readFileSync('/handoff/replicas','utf8').trim().split('\n');
+    writeFileSync('/handoff/writer.json',JSON.stringify({
+      owner,basic,digest:activeDigest,bearer
+    }),{mode:0o600});
+    await page.goto(base+'/');
+  }
   writeFileSync('/handoff/verified.json',JSON.stringify(basic),{mode:0o600});
   await submit('Sign out','/login');
   await login(true,'link-me',secret('local-link'));
@@ -266,21 +275,23 @@ async function resourceLifecycle(basic,digest) {
 
 // Exercise only this fixture's own newly registered public client. Never log a
 // response body, callback URL, session, authorization code or issued credential.
-async function authorizeNativeClient(basic, digest) {
-  stage='audit view';
-  await page.goto(base+'/admin/audit');
-  await page.getByRole('heading',{name:'Security events'}).waitFor();
-  await page.getByRole('cell',{name:'ACCOUNT_DISABLED', exact:true}).waitFor();
-  stage='public client registration';
-  await page.goto(base+'/admin/oauth-clients');
+async function authorizeNativeClient(basic, digest, reuseClient=false) {
   const client_id='busy-test';
   const redirect_uri=base+'/native-callback';
-  const form=page.locator('form[action$="/admin/oauth-clients"]');
-  await form.locator('[name=clientId]').fill(client_id);
-  await form.locator('[name=name]').fill('DAV acceptance');
-  await form.locator('[name=redirects]').fill(redirect_uri);
-  await click('Register application');
-  await page.getByText('Application registration saved.',{exact:true}).waitFor();
+  if(!reuseClient) {
+    stage='audit view';
+    await page.goto(base+'/admin/audit');
+    await page.getByRole('heading',{name:'Security events'}).waitFor();
+    await page.getByRole('cell',{name:'ACCOUNT_DISABLED', exact:true}).waitFor();
+    stage='public client registration';
+    await page.goto(base+'/admin/oauth-clients');
+    const form=page.locator('form[action$="/admin/oauth-clients"]');
+    await form.locator('[name=clientId]').fill(client_id);
+    await form.locator('[name=name]').fill('DAV acceptance');
+    await form.locator('[name=redirects]').fill(redirect_uri);
+    await click('Register application');
+    await page.getByText('Application registration saved.',{exact:true}).waitFor();
+  }
   const state=randomBytes(32).toString('base64url');
   const code_verifier=randomBytes(48).toString('base64url');
   const code_challenge=createHash('sha256').update(code_verifier).digest('base64url');
@@ -315,6 +326,7 @@ async function authorizeNativeClient(basic, digest) {
     assert.equal(await access(original),207);
     assert.equal(dav(basic).status,207);
     assert.equal(dav(digest,true).status,207);
+    if(reuseClient)return original.access_token;
     stage='local token rotation';
     const current=await exchange({grant_type:'refresh_token',refresh_token:original.refresh_token});
     assert.ok(original.refresh_token!==current.refresh_token && original.access_token!==current.access_token);
