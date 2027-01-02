@@ -51,6 +51,19 @@ class FileRangeTest {
     assertThat(reads).containsExactly(new Read(file.blob(),0,SIZE));
   }
 
+  @Test void optionalWhitespaceFollowsEqualsAndNeverSplitsPositions()throws IOException{
+    for(String ows:List.of(" ","\t"," \t  ")){
+      var response=request("GET","bytes="+ows+"1-4");
+      assertThat(response.getStatus()).isEqualTo(206);
+      assertThat(response.getHeader("Content-Range")).isEqualTo("bytes 1-4/2147483703");
+      assertThat(reads).containsExactly(new Read(file.blob(),1,4));
+    }
+    for(String invalid:List.of("bytes= 1 -4","bytes= 1- 4","bytes= 1-0","bytes= -0")){
+      assertThat(request("GET",invalid).getStatus()).isEqualTo(416);
+      assertThat(reads).isEmpty();
+    }
+  }
+
   @Test void dateWeakAndRepeatedValidatorsCannotAuthorizeAPartialRead()throws IOException{
     for(String[] headers:List.of(new String[]{"If-Range","Wed, 01 Jul 2026 15:30:59 GMT"},
         new String[]{"If-Range","W/"+file.etag()},new String[]{"If-Range",file.etag(),"If-Range",file.etag()},

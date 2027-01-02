@@ -410,14 +410,24 @@ class FilesController {
         && Collections.list(request.getHeaders("Range")).size()==1
         && (gate==null||gate.equals(node.etag())&&Collections.list(request.getHeaders("If-Range")).size()==1)){
       try{
-        String spec=range.substring(6);
+        // RFC 9110 §14.1.1, verified EID 7306. OWS follows the equals
+        // sign, but cannot separate the decimal positions or the hyphen.
+        int offset=6;
+        while(offset<range.length()&&(range.charAt(offset)==' '||range.charAt(offset)=='\t'))offset++;
+        String spec=range.substring(offset);
         if(!spec.matches("[0-9]*-[0-9]*"))throw new NumberFormatException();
         var pair=spec.split("-",-1);
-        start=pair[0].isEmpty()?Math.max(0,count-position(pair[1])):position(pair[0]);
-        long end=pair[0].isEmpty()||pair[1].isEmpty()?count-1:Math.min(count-1,position(pair[1]));
-        if(start<0||start>end||start>=count)throw new NumberFormatException();
-        selectedRange="bytes "+start+"-"+end+"/"+count;
-        count=end-start+1;
+        long suffix=pair[0].isEmpty()?position(pair[1]):-1;
+        // A positive suffix is satisfiable even on an empty file (§14.1.2).
+        // No valid last position exists for Content-Range. Ignore this Range
+        // under §14.2 and send the complete empty representation instead.
+        if(count!=0||suffix<=0){
+          start=suffix>=0?Math.max(0,count-suffix):position(pair[0]);
+          long end=pair[0].isEmpty()||pair[1].isEmpty()?count-1:Math.min(count-1,position(pair[1]));
+          if(start<0||start>end||start>=count)throw new NumberFormatException();
+          selectedRange="bytes "+start+"-"+end+"/"+count;
+          count=end-start+1;
+        }
       }catch(NumberFormatException invalid){
         response.setStatus(416);response.setHeader("Content-Range","bytes */"+count);return;
       }

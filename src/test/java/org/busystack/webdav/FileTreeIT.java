@@ -847,6 +847,30 @@ class FileTreeIT {
   }
 
   @Test
+  void byteRangesAcceptOptionalWhitespaceAndHandleEmptySuffixes()throws Exception{
+    assertThat(sendAs("PUT","/range","0123456789",aliceAuth).statusCode()).isEqualTo(201);
+    for(String ows:List.of(" ","\t","  \t ")){
+      var selected=sendAs("GET","/range","",aliceAuth,"Range","bytes="+ows+"2-5");
+      assertThat(selected.statusCode()).isEqualTo(206);
+      assertThat(selected.body()).isEqualTo("2345");
+      assertThat(selected.headers().firstValue("Content-Range")).contains("bytes 2-5/10");
+    }
+    assertThat(sendAs("PUT","/empty","",aliceAuth).statusCode()).isEqualTo(201);
+    for(String valid:List.of("bytes= -1","bytes=-999999999999999999999")){
+      var empty=sendAs("GET","/empty","",aliceAuth,"Range",valid);
+      assertThat(empty.statusCode()).isEqualTo(200);
+      assertThat(empty.body()).isEmpty();
+      assertThat(empty.headers().firstValue("Content-Range")).isEmpty();
+      assertThat(empty.headers().firstValue("Content-Length")).contains("0");
+    }
+    for(String invalid:List.of("bytes= 0-","bytes=-0")){
+      var rejected=sendAs("GET","/empty","",aliceAuth,"Range",invalid);
+      assertThat(rejected.statusCode()).isEqualTo(416);
+      assertThat(rejected.headers().firstValue("Content-Range")).contains("bytes */0");
+    }
+  }
+
+  @Test
   void streamConditionLockAndRetainedQuota() throws Exception {
     String folder="/documents/", file=folder+"a%20file";
     assertThat(sendAs("MKCOL",folder,"",aliceAuth).statusCode()).isEqualTo(201);

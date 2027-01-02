@@ -278,6 +278,13 @@ when an operator disables one credential mechanism.
 
 ### Applicability and errata
 
+* [Verified EID 7306](https://www.rfc-editor.org/errata/eid7306) corrects the
+  HTTP range grammar. Accept optional space and horizontal tab after the
+  equals sign. Reject whitespace inside the positions. RFC 9110 §14.1.2
+  also makes a positive suffix satisfiable on an empty file. No valid last
+  byte exists for Content-Range on that file, so §14.2 allows sending the
+  full empty representation with 200. A zero suffix and any first position
+  outside the selected representation still return 416.
 * [Verified EID 1068](https://www.rfc-editor.org/errata/eid1068) concerns
   a continued If field in an example. One field with multiple tagged lists
   is tested as distinct from two separate headers. [EID 1430](https://www.rfc-editor.org/errata/eid1430)
