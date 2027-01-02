@@ -25,7 +25,7 @@ test "$(docker inspect --format '{{.Config.User}}' "$image")" = "10001:10001"
 test "$(docker inspect --format '{{index .Config.Labels "org.opencontainers.image.version"}}' "$image")" = "$version"
 test "$(docker run --rm --entrypoint sha256sum "$image" application.jar | cut -d' ' -f1)" = "$(sha256sum "target/$jar" | cut -d' ' -f1)"
 docker save "$image" | gzip -n > "$out/image.tar.gz"
-cp "target/$jar" compose.yaml tls.yaml README.md LICENSE NOTICE THIRD-PARTY-NOTICES "$out/"
+cp "target/$jar" compose.yaml tls.yaml hardened.yaml database-access.conf HARDENING.md README.md LICENSE NOTICE THIRD-PARTY-NOTICES "$out/"
 cp docs/openapi.json "$out/"
 cp scripts/s3-snapshot.py scripts/{init-db,initialize,backup,restore,recover-local}.sh "$out/scripts/"
 cp scripts/image-config.py "$out/scripts/"
@@ -36,5 +36,5 @@ cp docs/conformance.md docs/requirements.tsv "$out/docs/"
 echo "BUSYSTACK_APPLICATION_IMAGE=$image" > "$out/image.env"
 python3 scripts/image-config.py --archive "$out/image.tar.gz" > "$out/image.id"
 echo "$revision" > "$out/SOURCE"
-(cd "$out" && sha256sum "$jar" image.* compose.yaml tls.yaml scripts/*.sh scripts/*.py docs/*.md docs/requirements.tsv README.md LICENSE NOTICE THIRD-PARTY-NOTICES SOURCE application.cdx.json openapi.json > SHA256SUMS)
+(cd "$out" && sha256sum "$jar" image.* compose.yaml tls.yaml hardened.yaml database-access.conf HARDENING.md scripts/*.sh scripts/*.py docs/*.md docs/requirements.tsv README.md LICENSE NOTICE THIRD-PARTY-NOTICES SOURCE application.cdx.json openapi.json > SHA256SUMS)
 python3 scripts/candidate.py --pack

@@ -22,7 +22,7 @@ page.on('response', response => {
 const click = name => page.getByRole('button', {name, exact: true}).click();
 const arrives = path => page.waitForURL(url => url.pathname === prefix + path);
 const submit = async (name,path) => Promise.all([arrives(path),click(name)]);
-const session = async () => (await context.cookies()).find(cookie => cookie.name === 'JSESSIONID')?.value;
+const session = async () => (await context.cookies()).find(cookie => cookie.name === '__Host-WebDAV')?.value;
 async function login(enroll,user=username,pass=password) {
   stage = enroll ? 'enrollment' : 'returning sign-in';
   await page.locator('#username').fill(user);

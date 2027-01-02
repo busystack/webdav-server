@@ -107,6 +107,12 @@ assert metadata["authorization_endpoint"]==base+"/oauth2/authorize"
 assert metadata["token_endpoint"]==base+"/oauth2/token"
 assert "S256" in metadata["code_challenge_methods_supported"]' "$BUSYSTACK_PUBLIC_BASE_URL"
   if [[ $mode == proxy ]]; then
+    for path in /team /team/actuator/health/readiness /team/login; do
+      "${probe[@]}" -D edge/headers -o /dev/null "$origin$path"
+      tr -d '\r' <edge/headers >edge/normalized
+      test "$(grep -icx 'Strict-Transport-Security: max-age=31536000; includeSubDomains' edge/normalized)" = 1
+      test "$(grep -icx 'X-Content-Type-Options: nosniff' edge/normalized)" = 1
+    done
     test "$("${probe[@]}" -o /dev/null -w '%{http_code}' "$origin/team/actuator/health/readiness")" = 404
     test "$("${probe[@]}" -o /dev/null -w '%{http_code} %{redirect_url}' "$origin/team")" = "308 $origin/team/"
   fi

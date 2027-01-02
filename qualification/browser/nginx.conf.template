@@ -13,6 +13,10 @@ http {
     scgi_temp_path /tmp/scgi;
     server {
         listen 127.0.0.1:@@PORT@@ ssl;
+        proxy_hide_header Strict-Transport-Security;
+        proxy_hide_header X-Content-Type-Options;
+        add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
+        add_header X-Content-Type-Options nosniff always;
         server_name localhost;
         ssl_certificate /tls/edge.crt;
         ssl_certificate_key /tls/edge.key;
@@ -27,6 +31,7 @@ http {
         proxy_set_header Connection "";
         proxy_set_header Host localhost:@@PORT@@;
         proxy_set_header Forwarded "";
+        proxy_set_header X-BusyStack-Client-IP $remote_addr;
         proxy_set_header X-Forwarded-For "";
         proxy_set_header X-Forwarded-Host "";
         proxy_set_header X-Forwarded-Proto "";

@@ -40,11 +40,19 @@ jobs:
           PYTHON
           cd "$BUSYSTACK_DAV_CACHE"
           sha256sum --check <<'EXPECTED'
-          83eeff8bfa9019a5b8068f6e01947e91418730f9c091ca69c1c776b0c84f38ae  org/busystack/dav-server-common/0.1.0/dav-server-common-0.1.0.jar
+          2a58baaa20baf40b72aa46055559d73192a5a30c4df7d660235207e29cfb3c03  org/busystack/dav-server-common/0.1.0/dav-server-common-0.1.0.jar
           3afd8f29bff976a00bc9d429814308dfa0e5dcf5a6a07cc9b4c6f1bb21e0e3c1  org/busystack/dav-server-common/0.1.0/dav-server-common-0.1.0.pom
           EXPECTED
       - name: Package verified JAR and image
         run: bash scripts/package.sh
+      - name: Verify every packaged library, runtime advisory and final container
+        run: |
+          checks="$BUSYSTACK_DAV_STAGE/checks"
+          (cd "$checks" && sha256sum -c SHA256SUMS)
+          python3 "$checks/packaged-inventory.py" target/webdav-server-*.jar
+          python3 "$checks/check-advisories.py" --sbom target/packaged.cdx.json
+          source target/distribution/image.env
+          python3 "$checks/check-container-advisories.py" --image "$BUSYSTACK_APPLICATION_IMAGE" --output target/container-os-advisories.json --cache-dir "$RUNNER_TEMP/trivy"
       - name: Start the packaged bundle and restore into fresh volumes
         run: bash scripts/verify-package.sh
       - name: Verify retained S3 contents into a separate Garage instance and database
@@ -69,5 +77,8 @@ jobs:
             target/surefire-reports/
             target/failsafe-reports/
             target/*.cdx.json
+            target/runtime-inventory.json
+            target/osv-*.json
+            target/container-os-advisories*.json
             target/classes/META-INF/sbom/
           if-no-files-found: error

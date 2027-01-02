@@ -42,7 +42,7 @@ require(revision == os.environ.get("GITHUB_SHA", revision), "Wrong checkout for 
 jar = f"{name}-{version}.jar"
 expected = {
     "README.md", "LICENSE", "NOTICE", "THIRD-PARTY-NOTICES", "image.tar.gz", "image.env",
-    "scripts/image-config.py", "image.id", "SOURCE", jar, "compose.yaml", "tls.yaml", "application.cdx.json", "docs/conformance.md", "docs/requirements.tsv",
+    "scripts/image-config.py", "image.id", "SOURCE", jar, "compose.yaml", "tls.yaml", "hardened.yaml", "database-access.conf", "HARDENING.md", "application.cdx.json", "docs/conformance.md", "docs/requirements.tsv",
     "docs/GETTING_STARTED.md", "scripts/init-db.sh", "scripts/initialize.sh", "scripts/backup.sh",
     "scripts/restore.sh", "scripts/recover-local.sh", "scripts/s3-snapshot.py", "openapi.json",
 }
@@ -67,7 +67,7 @@ def verify(directory):
             f"BUSYSTACK_APPLICATION_IMAGE=busystack/{name}:{version}-{revision[:12]}\n",
             "Image reference mismatch")
     for entry in expected:
-        if entry.startswith("scripts/") or entry in {"compose.yaml", "tls.yaml", "docs/conformance.md", "docs/requirements.tsv", "README.md",
+        if entry.startswith("scripts/") or entry in {"compose.yaml", "tls.yaml", "hardened.yaml", "database-access.conf", "HARDENING.md", "docs/conformance.md", "docs/requirements.tsv", "README.md",
                                                     "LICENSE", "NOTICE", "THIRD-PARTY-NOTICES"}:
             require(digest(Path(entry)) == digest(directory / entry), "Source mismatch in " + entry)
     require(digest(Path("docs/openapi.json")) == digest(directory / "openapi.json"), "API definition mismatch")
