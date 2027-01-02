@@ -11,7 +11,7 @@ sha256sum -c SHA256SUMS
 set -a
 source image.env
 set +a
-test "$(docker inspect --format '{{.Id}}' "$BUSYSTACK_APPLICATION_IMAGE")" = "$(cat image.id)"
+python3 scripts/image-config.py --verify "$BUSYSTACK_APPLICATION_IMAGE"
 export COMPOSE_PROJECT_NAME="webdavbrowser${GITHUB_RUN_ID:?}${GITHUB_RUN_ATTEMPT:?}"
 export COMPOSE_FILE=compose.yaml:tls.yaml
 public_port=18442

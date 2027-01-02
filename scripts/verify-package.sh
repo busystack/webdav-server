@@ -9,7 +9,7 @@ docker load -i image.tar.gz
 set -a
 source image.env
 set +a
-test "$(docker inspect --format '{{.Id}}' "$BUSYSTACK_APPLICATION_IMAGE")" = "$(cat image.id)"
+python3 scripts/image-config.py --verify "$BUSYSTACK_APPLICATION_IMAGE"
 export BUSYSTACK_PUBLIC_BASE_URL=https://localhost/team BUSYSTACK_ISSUER=https://localhost/team
 export BUSYSTACK_DATABASE_PASSWORD_FILE="$dir/service" BUSYSTACK_POSTGRES_ADMIN_PASSWORD_FILE="$dir/admin"
 openssl rand -hex 32 > service

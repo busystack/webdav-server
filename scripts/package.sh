@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+python3 scripts/test-image-config.py
 read -r name version < <(python3 - <<'PY'
 import re, xml.etree.ElementTree as ET
 root=ET.parse('pom.xml').getroot()
@@ -27,12 +28,13 @@ docker save "$image" | gzip -n > "$out/image.tar.gz"
 cp "target/$jar" compose.yaml tls.yaml README.md LICENSE NOTICE THIRD-PARTY-NOTICES "$out/"
 cp docs/openapi.json "$out/"
 cp scripts/s3-snapshot.py scripts/{init-db,initialize,backup,restore,recover-local}.sh "$out/scripts/"
+cp scripts/image-config.py "$out/scripts/"
 cp target/classes/META-INF/sbom/application.cdx.json "$out/"
 mkdir -p "$out/docs"
 cp README.md "$out/docs/GETTING_STARTED.md"
 cp docs/conformance.md docs/requirements.tsv "$out/docs/"
 echo "BUSYSTACK_APPLICATION_IMAGE=$image" > "$out/image.env"
-docker inspect --format '{{.Id}}' "$image" > "$out/image.id"
+python3 scripts/image-config.py --archive "$out/image.tar.gz" > "$out/image.id"
 echo "$revision" > "$out/SOURCE"
 (cd "$out" && sha256sum "$jar" image.* compose.yaml tls.yaml scripts/*.sh scripts/*.py docs/*.md docs/requirements.tsv README.md LICENSE NOTICE THIRD-PARTY-NOTICES SOURCE application.cdx.json openapi.json > SHA256SUMS)
 python3 scripts/candidate.py --pack

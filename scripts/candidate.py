@@ -42,7 +42,7 @@ require(revision == os.environ.get("GITHUB_SHA", revision), "Wrong checkout for 
 jar = f"{name}-{version}.jar"
 expected = {
     "README.md", "LICENSE", "NOTICE", "THIRD-PARTY-NOTICES", "image.tar.gz", "image.env",
-    "image.id", "SOURCE", jar, "compose.yaml", "tls.yaml", "application.cdx.json", "docs/conformance.md", "docs/requirements.tsv",
+    "scripts/image-config.py", "image.id", "SOURCE", jar, "compose.yaml", "tls.yaml", "application.cdx.json", "docs/conformance.md", "docs/requirements.tsv",
     "docs/GETTING_STARTED.md", "scripts/init-db.sh", "scripts/initialize.sh", "scripts/backup.sh",
     "scripts/restore.sh", "scripts/recover-local.sh", "scripts/s3-snapshot.py", "openapi.json",
 }
@@ -92,7 +92,7 @@ def verify(directory):
 def pack():
     source = Path("target/distribution")
     metadata = verify(source)
-    image = json.loads(subprocess.check_output(["docker", "image", "inspect", metadata["imageId"]]))[0]
+    image = json.loads(subprocess.check_output(["docker", "image", "inspect", f"busystack/{name}:{version}-{revision[:12]}"]))[0]
     labels = image["Config"]["Labels"]
     require(labels["org.opencontainers.image.revision"] == revision and
             labels["org.opencontainers.image.version"] == version and

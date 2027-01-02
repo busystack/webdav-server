@@ -74,9 +74,19 @@ published version.
 On Linux AMD64 with Docker and Compose v2.24.4 or newer, extract the verified
 Actions ZIP and verify the outer SHA-256 using the independent CI record.
 Run `sha256sum -c SHA256SUMS`, then extract the single Linux tarball into
-an empty directory. In that directory repeat `sha256sum -c SHA256SUMS`,
-run `docker load -i image.tar.gz` and compare the loaded image ID with
-`image.id`. Keep the outer candidate.json receipt for update and audit.
+an empty directory. In that directory repeat `sha256sum -c SHA256SUMS` and
+then verify the loaded image with Python 3.9 or newer.
+
+```bash
+docker load -i image.tar.gz
+. ./image.env
+python3 scripts/image-config.py --verify "$BUSYSTACK_APPLICATION_IMAGE"
+```
+
+`image.id` contains the SHA-256 of the image configuration, including layer
+digests. Docker may display an index or manifest digest as the local image
+ID. The verifier reads the saved configuration in that case. Stop on any
+verification failure. Keep the outer candidate.json receipt for update and audit.
 Copy image.env to .env. Configure BUSYSTACK_PUBLIC_BASE_URL and BUSYSTACK_ISSUER
 with the same HTTPS URL without a trailing slash. Keep any URL prefix intact
 at your TLS reverse proxy. Set BUSYSTACK_DATABASE_PASSWORD_FILE and
