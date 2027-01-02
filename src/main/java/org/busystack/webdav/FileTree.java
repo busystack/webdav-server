@@ -26,7 +26,6 @@ class FileTree {
   record Node(UUID id,UUID parent,String name,boolean folder,long revision,UUID version,
               UUID blob,long length,String type,Instant modified,Instant created,byte[] dead) {
     String etag(){return version==null?null:"\""+version+"\"";}
-    String token(){return "urn:busystack:files:"+id+":"+revision;}
   }
   // Preserve a descendant's own URL and error through the transaction rollback.
   static final class MemberFailure extends RuntimeException {
@@ -193,7 +192,7 @@ class FileTree {
         if(item==null)return DavIf.ResourceState.ABSENT;
         var states=new HashSet<String>();
         locks(item).forEach(lock->states.add(lock.uri()));
-        if(item.folder())states.add(access.external(item.token()));
+        if(item.folder())states.add(checkpoint(item.id(),item.revision()));
         return new DavIf.ResourceState(item.etag(),states);
       }))throw new DavException(412,null);
       tokens=condition.submittedTokens();
@@ -323,6 +322,7 @@ class FileTree {
 
   @Scheduled(fixedDelay=60000)
   public void cleanup() {
+    db.update("DELETE FROM public.file_pages WHERE expires_at<=now()");
     db.update("DELETE FROM public.file_shared_tokens WHERE expires_at<=now()");
     db.update("DELETE FROM public.file_downloads WHERE expires_at<=now()");
     for(UUID key:db.queryForList("""
@@ -737,6 +737,20 @@ class FileTree {
   }
   private static final String PAGE="urn:busystack:files-page:";
 
+  private static final String CHECKPOINT="urn:busystack:files:";
+
+  String checkpoint(UUID folder,long revision){
+    // All readers and writers hold the owner's account lock. Reuse the same token
+    // on retries, including the last page of a now-historical snapshot.
+    var ids=db.queryForList("SELECT id FROM public.file_checkpoints WHERE folder_id=? AND revision=?",
+        UUID.class,folder,revision);
+    UUID id=ids.isEmpty()?db.queryForObject("""
+        INSERT INTO public.file_checkpoints(owner_id,folder_id,revision)
+        SELECT owner_id,id,? FROM public.file_nodes WHERE id=? RETURNING id
+        """,UUID.class,revision,folder):ids.getFirst();
+    return access.external(CHECKPOINT+id);
+  }
+
   private SyncWindow window(UUID owner,Node folder,String token){
     if(token.isEmpty())return new SyncWindow(0,folder.revision(),true,"");
     try{
@@ -744,21 +758,26 @@ class FileTree {
         var id=UUID.fromString(token.substring(PAGE.length()));
         if(!token.equals(PAGE+id))throw new IllegalArgumentException();
         var pages=db.query("""
-            SELECT * FROM public.file_pages WHERE id=? AND owner_id=? AND folder_id=? AND expires_at>now()
+            SELECT * FROM public.file_pages WHERE id=? AND owner_id=? AND folder_id=? AND expires_at>clock_timestamp()
             """,(rs,n)->new SyncWindow(rs.getLong("from_revision"),rs.getLong("through_revision"),
                 rs.getBoolean("initial"),rs.getString("last_name")),id,owner,folder.id());
         if(pages.size()!=1||pages.getFirst().through()>folder.revision())throw new IllegalArgumentException();
         return pages.getFirst();
       }
-      String prefix="urn:busystack:files:"+folder.id()+":";
-      if(!token.startsWith(prefix))throw new IllegalArgumentException();
-      long revision=Long.parseLong(token.substring(prefix.length()));
-      if(!token.equals(prefix+revision))throw new IllegalArgumentException();
-      return new SyncWindow(revision,folder.revision(),false,"");
+      if(!token.startsWith(CHECKPOINT))throw new IllegalArgumentException();
+      var id=UUID.fromString(token.substring(CHECKPOINT.length()));
+      if(!token.equals(CHECKPOINT+id))throw new IllegalArgumentException();
+      var issued=db.queryForList("""
+          SELECT revision FROM public.file_checkpoints WHERE id=? AND owner_id=? AND folder_id=?
+          """,Long.class,id,owner,folder.id());
+      if(issued.size()!=1)throw new IllegalArgumentException();
+      return new SyncWindow(issued.getFirst(),folder.revision(),false,"");
     }catch(IllegalArgumentException invalid){throw new DavException(403,d("valid-sync-token"));}
   }
 
-  String sync(UUID owner,Node folder,String token,int limit,java.util.function.BiConsumer<String,Node> emit){
+  record SyncMember(String name,Node item,boolean collection){}
+
+  String sync(UUID owner,Node folder,String token,int limit,java.util.function.Consumer<SyncMember> emit){
     var page=window(owner,folder,access.internal(token));
     var names=db.queryForList("""
         SELECT name FROM (
@@ -768,19 +787,32 @@ class FileTree {
         ) AS latest WHERE (NOT ? OR node_id IS NOT NULL) ORDER BY name LIMIT ?
         """,String.class,folder.id(),page.after(),page.through(),page.lastKey(),page.initial(),limit+1);
     for(var name:names.subList(0,Math.min(names.size(),limit))){
-      Node item=db.queryForObject("""
+      SyncMember member=db.queryForObject("""
           SELECT c.node_id AS id,c.parent_id,c.name,c.version_id IS NULL AS folder,
+            n.deleted_at IS NULL AND n.parent_id=c.parent_id AND n.name=c.name AS accessible,
+            CASE WHEN c.node_id IS NULL THEN (
+              SELECT p.folder_revision IS NOT NULL FROM public.file_changes p
+              WHERE p.parent_id=c.parent_id AND p.name=c.name AND p.revision<c.revision AND p.node_id IS NOT NULL
+              ORDER BY p.revision DESC LIMIT 1
+            ) END AS removed_folder,
             COALESCE(c.folder_revision,0) AS revision,c.version_id AS current_version,c.dead,n.born_at,
             v.created_at,v.media_type,v.object_id,COALESCE(b.bytes,v.purged_bytes) AS bytes
           FROM public.file_changes c LEFT JOIN public.file_nodes n ON n.id=c.node_id
           LEFT JOIN public.file_versions v ON v.id=c.version_id
           LEFT JOIN public.file_objects b ON b.id=v.object_id
           WHERE c.parent_id=? AND c.name=? AND c.revision<=? ORDER BY c.revision DESC LIMIT 1
-          """,(rs,n)->rs.getObject("id")==null?null:row(rs,n),folder.id(),name,page.through());
-      emit.accept(name,item);
+          """,(rs,n)->{
+            if(rs.getObject("id")==null)return new SyncMember(name,null,rs.getBoolean("removed_folder"));
+            // Replaying metadata through a mount must never resolve locks, ACLs or
+            // properties for a resource which has left the authorized namespace.
+            if(access.anchor()!=null&&!rs.getBoolean("accessible"))
+              throw new DavException(403,d("valid-sync-token"));
+            return new SyncMember(name,row(rs,n),rs.getBoolean("folder"));
+          },folder.id(),name,page.through());
+      emit.accept(member);
     }
-    db.update("DELETE FROM public.file_pages WHERE folder_id=? AND expires_at<=now()",folder.id());
-    if(names.size()<=limit)return access.external("urn:busystack:files:"+folder.id()+":"+page.through());
+    db.update("DELETE FROM public.file_pages WHERE folder_id=? AND expires_at<=clock_timestamp()",folder.id());
+    if(names.size()<=limit)return checkpoint(folder.id(),page.through());
     var cursor=page.next(names.get(limit-1));
     return access.external(PAGE+db.queryForObject("""
         INSERT INTO public.file_pages(owner_id,folder_id,from_revision,through_revision,initial,last_name)

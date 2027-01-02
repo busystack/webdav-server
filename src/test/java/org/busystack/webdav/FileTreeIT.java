@@ -782,6 +782,80 @@ class FileTreeIT {
     assertThat(api("DELETE",changed,"").statusCode()).isEqualTo(204);
     assertThat(jdbc.queryForObject("SELECT reserved FROM public.file_quota WHERE owner_id=?",Long.class,alice)).isZero();
   }
+  private static String syncQuery(String cursor,boolean paged){
+    return "<sync-collection xmlns='DAV:'><sync-token>"+cursor+"</sync-token><sync-level>1</sync-level>"
+        +(paged?"<limit><nresults>1</nresults></limit>":"")
+        +"<prop><getetag/><displayname/><lockdiscovery/></prop></sync-collection>";
+  }
+
+  @Test
+  void syncChecksCurrentAuthorityEvenOnHistoricalPagesAndInvalidatesOldTokens()throws Exception{
+    assertThat(sendAs("MKCOL","/visible/","",aliceAuth).statusCode()).isEqualTo(201);
+    for(String item:List.of("a","b")){
+      assertThat(sendAs("PUT","/visible/"+item,item,aliceAuth).statusCode()).isEqualTo(201);
+    }
+    var mount=grantFolder("visible",false);
+    String cursor=token(shared("REPORT",mount,syncQuery("",true)).body());
+    String checkpoint=token(shared("REPORT",mount,syncQuery("",false)).body());
+    var move=sendAs("MOVE","/visible/b","",aliceAuth,"Destination","/team/dav/private");
+    assertThat(move.statusCode()).isEqualTo(201);
+    var hidden=sendAs("LOCK","/private",LOCK_INFO,aliceAuth);
+    String lock=hidden.headers().firstValue("Lock-Token").orElseThrow();
+    var retry=shared("REPORT",mount,syncQuery(cursor,false));
+    assertThat(retry.statusCode()).isEqualTo(403);
+    assertThat(retry.body()).contains("valid-sync-token").doesNotContain("private",lock.substring(1,lock.length()-1));
+    var delta=shared("REPORT",mount,syncQuery(checkpoint,false));
+    assertThat(delta.statusCode()).isEqualTo(207);
+    assertThat(delta.body()).contains(mount+"b","404 Not Found").doesNotContain("private");
+    checkpoint=token(delta.body());
+    jdbc.update("UPDATE public.accounts SET enabled=false WHERE id=?",bob);
+    assertThat(shared("REPORT",mount,syncQuery(checkpoint,false)).statusCode()).isIn(401,403);
+    jdbc.update("UPDATE public.accounts SET enabled=true WHERE id=?",bob);
+    assertThat(shared("REPORT",mount,syncQuery(checkpoint,false)).body()).contains("valid-sync-token");
+    var next=token(shared("REPORT",mount,syncQuery("",false)).body());
+    assertThat(next).isNotEqualTo(checkpoint);
+    jdbc.update("UPDATE public.file_shared_tokens SET expires_at=now()-interval '1 minute' WHERE account_id=?",bob);
+    var reissued=token(shared("REPORT",mount,syncQuery("",false)).body());
+    assertThat(reissued).isNotEqualTo(next);
+    assertThat(shared("REPORT",mount,syncQuery(next,false)).statusCode()).isEqualTo(403);
+  }
+
+  @Test
+  void onlyIssuedCheckpointsWorkAndRecoveryRetiresEveryCursor()throws Exception{
+    assertThat(sendAs("MKCOL","/sync/","",aliceAuth).statusCode()).isEqualTo(201);
+    for(String file:List.of("a","b"))
+      assertThat(sendAs("PUT","/sync/"+file,file,aliceAuth).statusCode()).isEqualTo(201);
+    assertThat(sendAs("MKCOL","/sync/c/","",aliceAuth).statusCode()).isEqualTo(201);
+    var checkpoint=token(sendAs("REPORT","/sync/",syncQuery("",false),aliceAuth).body());
+    String folderId=jdbc.queryForObject("SELECT id::text FROM public.file_nodes WHERE owner_id=? AND name='sync'",
+        String.class,alice);
+    String fabricated="urn:busystack:files:"+folderId+":1";
+    assertThat(sendAs("REPORT","/sync/",syncQuery(fabricated,false),aliceAuth).body()).contains("valid-sync-token");
+    var page=token(sendAs("REPORT","/sync/",syncQuery("",true),aliceAuth).body());
+    var request="<propfind xmlns='DAV:'><prop><sync-token/></prop></propfind>";
+    assertThat(sendAs("PROPFIND","/sync/",request,aliceAuth,"Depth","0").body()).contains(checkpoint);
+    assertThat(sendAs("DELETE","/sync/c/","",aliceAuth,"If","</team/dav/sync/> (<"+checkpoint+">)")
+        .statusCode()).isEqualTo(204);
+    var deletion=sendAs("REPORT","/sync/",syncQuery(checkpoint,false),aliceAuth);
+    assertThat(deletion.body()).contains("/sync/c/","404 Not Found");
+    assertThat(sendAs("PUT","/sync/d","stale",aliceAuth,"If","</team/dav/sync/> (<"+checkpoint+">)")
+        .statusCode()).isEqualTo(412);
+    jdbc.update("UPDATE public.accounts SET enabled=false WHERE id=?",alice);
+    jdbc.update("UPDATE public.accounts SET enabled=true WHERE id=?",alice);
+    for(String old:List.of(checkpoint,page))
+      assertThat(sendAs("REPORT","/sync/",syncQuery(old,false),aliceAuth).body()).contains("valid-sync-token");
+    var current=token(sendAs("REPORT","/sync/",syncQuery("",false),aliceAuth).body());
+    assertThat(current).isNotEqualTo(token(deletion.body()));
+    var freshPage=token(sendAs("REPORT","/sync/",syncQuery("",true),aliceAuth).body());
+    jdbc.update("UPDATE public.system_state SET recovery_epoch=gen_random_uuid()");
+    for(String old:List.of(current,freshPage)){
+      var rejected=sendAs("REPORT","/sync/",syncQuery(old,false),aliceAuth);
+      assertThat(rejected.statusCode()).isEqualTo(403);
+      assertThat(rejected.body()).contains("valid-sync-token");
+    }
+  }
+
+
   private String sync(String token)throws Exception{
     String request="<sync-collection xmlns='DAV:' xmlns:p='urn:test'><sync-token>"+token+"</sync-token>"
         +"<sync-level>1</sync-level><limit><nresults>1</nresults></limit>"

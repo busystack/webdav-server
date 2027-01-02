@@ -238,11 +238,12 @@ class FilesController {
             if(!folder.folder())throw new DavException(403,d("supported-report"));
             var root=add(document(),d("multistatus"));
             var quota=tree.quota(owner);
-            String next=tree.sync(owner,folder,token,limit,(name,item)->{
-              var relative=new ArrayList<>(path);relative.add(name);
+            String next=tree.sync(owner,folder,token,limit,member->{
+              var item=member.item();
+              var relative=new ArrayList<>(path);relative.add(member.name());
               if(item==null){
                 var missing=add(root,d("response"));
-                text(missing,d("href"),tree.href(relative,false));
+                text(missing,d("href"),tree.href(relative,member.collection()));
                 text(missing,d("status"),"HTTP/1.1 404 Not Found");
               }else properties(owner,root,item,relative,report,quota);
             });
@@ -393,7 +394,7 @@ class FilesController {
           }
           case "supported-query-grammar-set" ->
               add(add(add(add(values,key),d("supported-query-grammar")),d("grammar")),d("basicsearch"));
-          case "sync-token" -> text(values,key,access.external(node.token()));
+          case "sync-token" -> text(values,key,tree.checkpoint(node.id(),node.revision()));
           case "current-user-principal" -> text(add(values,key),d("href"),tree.directory(actor).href(access.user(actor)));
           case "owner" -> text(add(values,key),d("href"),tree.directory(actor).href(actor));
           case "principal-collection-set" -> text(add(values,key),d("href"),tree.directory(actor).href(null));

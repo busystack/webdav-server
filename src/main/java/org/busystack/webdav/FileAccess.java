@@ -124,7 +124,9 @@ class FileAccess {
     UUID id=db.queryForObject("""
         INSERT INTO public.file_shared_tokens(folder_id,account_id,epoch,internal_token) VALUES (?,?,?,?)
         ON CONFLICT(folder_id,account_id,epoch,internal_token)
-        DO UPDATE SET expires_at=EXCLUDED.expires_at RETURNING id
+        DO UPDATE SET expires_at=EXCLUDED.expires_at,
+            id=CASE WHEN file_shared_tokens.expires_at<=clock_timestamp() THEN EXCLUDED.id
+                ELSE file_shared_tokens.id END RETURNING id
         """,UUID.class,anchor,actor,epoch,token);
     return (FileTree.partial(token)?PAGE:CHECKPOINT)+id;
   }
@@ -138,7 +140,7 @@ class FileAccess {
       if(!token.equals(prefix+id))throw new IllegalArgumentException();
       var values=db.queryForList("""
           SELECT internal_token FROM public.file_shared_tokens
-          WHERE id=? AND folder_id=? AND account_id=? AND epoch=? AND expires_at>now()
+          WHERE id=? AND folder_id=? AND account_id=? AND epoch=? AND expires_at>clock_timestamp()
           """,String.class,id,anchor,actor,epoch);
       if(values.size()!=1||FileTree.partial(values.getFirst())!=partial(token))throw new IllegalArgumentException();
       return values.getFirst();
