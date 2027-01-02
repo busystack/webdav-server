@@ -35,33 +35,35 @@ class FilesController {
   @RequestMapping("/api/v1/principals/**")
   void principal(HttpServletRequest request,HttpServletResponse response,Authentication auth)throws IOException {
     var actor=UUID.fromString(auth.getName());
-    var directory=tree.directory(actor);
+    response.setHeader("Cache-Control","no-store");
     try {
-      var id=directory.target(request.getRequestURI());
-      var depths=Collections.list(request.getHeaders("Depth"));
-      if(request.getMethod().equals("OPTIONS")){
-        requireEmpty(request);
+      uncoded(request,response);
+      boolean options=request.getMethod().equals("OPTIONS");
+      if(options)requireEmpty(request);
+      byte[] body=options?null:xmlBody(request);
+      var result=tree.principalRead(actor,directory->{
+        var id=directory.target(request.getRequestURI());
+        if(options)return null;
+        var depths=Collections.list(request.getHeaders("Depth"));
+        if(request.getMethod().equals("PROPFIND")){
+          var selection=propfind(body,request.getContentType());
+          if(depths.size()!=1||!Set.of("0","1").contains(depths.getFirst()))
+            throw new DavException(403,d("propfind-finite-depth"));
+          var root=add(document(),d("multistatus"));
+          directory.describe(root,id,selection,ExpandProperty.depth(depths));
+          return new PrincipalDirectory.Result(207,root);
+        }
+        if(!request.getMethod().equals("REPORT")){
+          response.setHeader("Allow","OPTIONS, PROPFIND, REPORT");
+          throw new DavException(405,null);
+        }
+        return directory.report(parse(body,request.getContentType()),depths,true,id,Set.of(id==null?actor:id),
+            (parent,href,props)->resolveReference(parent,actor,directory,href,props));
+      });
+      if(options){
         response.setHeader("Allow","OPTIONS, PROPFIND, REPORT");
         response.setHeader("DAV","access-control");
-        return;
-      }
-      byte[] body=xmlBody(request);
-      if(request.getMethod().equals("PROPFIND")){
-        if(depths.size()!=1||!Set.of("0","1").contains(depths.getFirst()))
-          throw new DavException(403,d("propfind-finite-depth"));
-        var selection=propfind(body,request.getContentType());
-        var root=add(document(),d("multistatus"));
-        directory.describe(root,id,selection,ExpandProperty.depth(depths));
-        xml(response,207,bytes(root.getOwnerDocument()));
-        return;
-      }
-      if(!request.getMethod().equals("REPORT")){
-        response.setHeader("Allow","OPTIONS, PROPFIND, REPORT");
-        throw new DavException(405,null);
-      }
-      var result=directory.report(parse(body,request.getContentType()),depths,true,id,Set.of(id==null?actor:id),
-          (parent,href,props)->resolveReference(parent,actor,directory,href,props));
-      xml(response,result.status(),bytes(result.body().getOwnerDocument()));
+      }else xml(response,result.status(),bytes(result.body().getOwnerDocument()));
     }catch(DavException failure){
       if(failure.condition()==null)response.setStatus(failure.status());
       else{
@@ -72,13 +74,30 @@ class FilesController {
     }
   }
 
+  private void canonicalCollection(HttpServletRequest request,HttpServletResponse response,List<String> path){
+    if(!request.getRequestURI().endsWith("/"))
+      response.setHeader("Content-Location",tree.href(path,true));
+  }
+
   private static void requireEmpty(HttpServletRequest request)throws IOException{
     // Reading a byte also covers HTTP/2 and chunked requests of unknown length.
     if(request.getContentLengthLong()>0||request.getInputStream().read()!=-1)
       throw new DavException(415,null);
   }
 
+  // No receiver in this namespace decodes a content coding. Never store
+  // coded bytes and later serve them as an unencoded representation.
+  static void uncoded(HttpServletRequest request,HttpServletResponse response){
+    for(String coding:Collections.list(request.getHeaders("Content-Encoding"))){
+      for(String name:coding.split(",",-1))if(!name.isBlank()&&!"identity".equalsIgnoreCase(name.trim())){
+        response.setHeader("Accept-Encoding","identity");
+        throw new DavException(415,null);
+      }
+    }
+  }
+
   private static byte[] xmlBody(HttpServletRequest request)throws IOException{
+    if(Collections.list(request.getHeaders("Content-Type")).size()>1)throw new DavException(400,null);
     var bytes=request.getInputStream().readNBytes(MAX_REQUEST+1);
     var type=request.getContentType();
     if(bytes.length>0&&type!=null&&!Set.of("text/xml","application/xml").contains(
@@ -155,19 +174,21 @@ class FilesController {
       return;
     }
     try{
+      if(!Set.of("GET","HEAD").contains(request.getMethod()))response.setHeader("Cache-Control","no-store");
       access.admit();
+      uncoded(request,response);
       if(Set.of("GET","HEAD","OPTIONS","COPY","MOVE","DELETE","UNLOCK").contains(request.getMethod()))
         requireEmpty(request);
       switch(request.getMethod()){
         case "OPTIONS" -> {
-          var supported=tree.capabilities(owner,path);
+          var supported=tree.capabilities(owner,path,request);
+          if(supported.collection())canonicalCollection(request,response,path);
           response.setHeader("Allow",String.join(", ",supported.methods()));
-          response.setHeader("DAV","1, 2, access-control, extended-mkcol"+
+          response.setHeader("DAV","1, 2, 3, access-control, extended-mkcol"+
               (supported.collection()?", sync-collection":""));
           if(supported.methods().contains("SEARCH"))response.setHeader("DASL","<DAV:basicsearch>");
         }
         case "SEARCH" -> {
-          response.setHeader("Cache-Control","no-store");
           var input=parse(xmlBody(request),request.getContentType());
           xml(response,207,tree.search(owner,path,request,input,(root,item,parts,props,quota)->properties(owner,root,item,parts,props,quota)));
         }
@@ -180,6 +201,7 @@ class FilesController {
             return;
           }
           tree.createFolder(owner,path,request,mkcol.values());
+          canonicalCollection(request,response,path);
           response.setStatus(201);
         }
         case "PUT" -> {
@@ -279,11 +301,15 @@ class FilesController {
           Element selection=propfind(body,request.getContentType());
           if(Collections.list(request.getHeaders("Depth")).size()>1)throw new DavException(400,null);
           String depth=request.getHeader("Depth");
-          if(!"0".equals(depth)&&!"1".equals(depth))throw new DavException(403,d("propfind-finite-depth"));
+          if(depth!=null&&!depth.equalsIgnoreCase("infinity")&&!Set.of("0","1").contains(depth))throw new DavException(400,null);
           byte[] data=tree.inspect(owner,path,request,node->{
+            if(node.folder()){
+              if(depth==null||depth.equalsIgnoreCase("infinity"))throw new DavException(403,d("propfind-finite-depth"));
+              canonicalCollection(request,response,path);
+            }
             var root=add(document(),d("multistatus"));
             var quota=tree.quota(owner);
-            walk(owner,root,node,path,selection,quota,Integer.parseInt(depth));
+            walk(owner,root,node,path,selection,quota,node.folder()?Integer.parseInt(depth):0);
             return bytes(root.getOwnerDocument());
           });
           xml(response,207,data);
@@ -317,7 +343,7 @@ class FilesController {
         xml(response,207,bytes(multi.getOwnerDocument()));
         return;
       }
-      if(failure.status()==405)response.setHeader("Allow",String.join(", ",tree.capabilities(owner,path).methods()));
+      if(failure.status()==405)response.setHeader("Allow",String.join(", ",tree.capabilities(owner,path,null).methods()));
       if(failure.condition()!=null){
         var error=DavErrors.append(document(),failure.condition(),failure.failingHref(),failure.requiredPrivilege());
         xml(response,failure.status(),bytes(error.getOwnerDocument()));
@@ -439,7 +465,7 @@ class FilesController {
             if(node.folder())add(add(add(reports,d("supported-report")),d("report")),d("sync-collection"));
           }
           case "creationdate" -> text(values,key,node.created().toString());
-          case "displayname" -> text(values,key,path.isEmpty()?"Files":node.name());
+          case "displayname" -> text(values,key,node.parent()==null?"Files":node.name());
           case "resourcetype" -> {var type=add(values,key);if(node.folder())add(type,d("collection"));}
           case "getetag" -> text(values,key,node.etag());
           case "getcontentlength" -> text(values,key,Long.toString(node.length()));

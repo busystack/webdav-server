@@ -84,7 +84,7 @@ final class BasicSearch {
       if(selection==null)throw invalid();
       var value=single(selection);
       structural(value);
-      if(children(value).stream().anyMatch(e->!scalarText(e).isBlank()))throw invalid();
+      if(children(value).stream().anyMatch(e->!scalarText(e).isBlank()||!children(e).isEmpty()))throw invalid();
       if(!is(value,DAV,"prop")&&!is(value,DAV,"allprop"))throw invalid();
     }
     var where=child(query,DAV,"where");
@@ -99,7 +99,10 @@ final class BasicSearch {
         if(!is(order,DAV,"order")||parts.isEmpty()||parts.size()>2)throw invalid();
         sensitive(order);
         boolean desc=parts.size()==2&&is(parts.getLast(),DAV,"descending");
-        if(parts.size()==2)structural(parts.getLast());
+        if(parts.size()==2){
+          structural(parts.getLast());
+          if(!children(parts.getLast()).isEmpty())throw invalid();
+        }
         if(!desc&&parts.size()==2&&!is(parts.getLast(),DAV,"ascending"))throw invalid();
         keys.add(FIELDS.get(field(parts.getFirst()))+(desc?" DESC NULLS LAST":" ASC NULLS FIRST"));
       }
@@ -163,7 +166,7 @@ final class BasicSearch {
   private String defined(Element prop) {
     if (!is(prop, DAV, "prop")) throw invalid();
     var item = single(prop);
-    if (!children(item).isEmpty()) throw invalid();
+    if (!children(item).isEmpty() || !scalarText(item).isBlank()) throw invalid();
     var key = name(item);
     if (key.equals(d("creationdate"))) return "(n.born_at IS NOT NULL)";
     boolean folder = FileProperties.live(true).contains(key);

@@ -153,7 +153,9 @@ class Uploads {
           response.setStatus(200);
         }
         case "PATCH" -> {
-          if(!"application/offset+octet-stream".equalsIgnoreCase(r.getContentType()))
+          FilesController.uncoded(r,response);
+          if(Collections.list(r.getHeaders("Content-Type")).size()!=1
+              ||!"application/offset+octet-stream".equalsIgnoreCase(r.getContentType()))
             throw new DavException(415,null);
           long offset=number(r,"Upload-Offset");
           if(offset!=current.offset())throw new DavException(409,null);

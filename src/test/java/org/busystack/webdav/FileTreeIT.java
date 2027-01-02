@@ -177,6 +177,78 @@ class FileTreeIT {
     assertThat(sendAs("GET","/roles/file","",aliceAuth).body()).isEqualTo("editor");
   }
 
+  @Autowired org.busystack.dav.security.DigestCredentials digestCredentials;
+
+  @Test
+  void independentDigestClientAndBasicSeeTheSameAuthorizedProperties()throws Exception{
+    String path="/protected";
+    var put=sendAs("PUT",path,"original",aliceAuth);
+    assertThat(put.statusCode()).isEqualTo(201);
+    var issued=digestCredentials.issue(alice,"independent HTTPS client",Instant.now().plusSeconds(3600));
+    var ca=java.nio.file.Path.of(URI.create(org.busystack.dav.testing.TestTls.instance().keyStore()))
+        .resolveSibling("ca.pem");
+    var client=new ProcessBuilder("curl","-q","--config","-","--digest","--cacert",ca.toString(),
+        "--silent","--max-time","25","-X","PROPFIND","-H","Depth: 0",
+        "--write-out","\n%{http_code}","https://127.0.0.1:"+port+"/team/dav"+path).start();
+    try(var input=client.getOutputStream()){
+      input.write(("user = \""+issued.login()+":"+issued.secret()+"\"\n").getBytes(StandardCharsets.US_ASCII));
+    }
+    var result=new String(client.getInputStream().readAllBytes(),StandardCharsets.UTF_8);
+    assertThat(client.waitFor()).isZero();
+    var basic=sendAs("PROPFIND",path,"",aliceAuth,"Depth","0");
+    assertThat(basic.statusCode()).isEqualTo(207);
+    assertThat(result).isEqualTo(basic.body()+"\n207");
+    var bob=sendAs("PROPFIND",path,"",bobAuth,"Depth","0");
+    assertThat(bob.statusCode()).isEqualTo(404);
+    assertThat(bob.body()).doesNotContain(put.headers().firstValue("ETag").orElseThrow());
+  }
+
+  private static void verifyOptions(HttpResponse<String> result,boolean collection,String methods){
+    assertThat(result.statusCode()).isEqualTo(200);
+    var meta=result.headers();
+    assertThat(meta.allValues("DAV")).hasSize(1);
+    String expected="1,2,3,access-control,extended-mkcol"+(collection?",sync-collection":"");
+    assertThat(meta.firstValue("DAV").orElseThrow().split(",\\s*"))
+        .containsExactlyInAnyOrder(expected.split(","));
+    assertThat(meta.allValues("Allow")).hasSize(1);
+    assertThat(meta.firstValue("Allow").orElseThrow().split(",\\s*"))
+        .containsExactlyInAnyOrder(methods.split(" "));
+    if(methods.contains("SEARCH"))assertThat(meta.allValues("DASL")).containsExactly("<DAV:basicsearch>");
+    else assertThat(meta.allValues("DASL")).isEmpty();
+    assertThat(meta.firstValue("Cache-Control").orElseThrow()).contains("no-store");
+  }
+
+  @Test
+  void optionsClassesAndMethodsAreExactPerResourceAndMount()throws Exception{
+    assertThat(sendAs("MKCOL","/discover/","",aliceAuth).statusCode()).isEqualTo(201);
+    assertThat(sendAs("MKCOL","/discover/folder/","",aliceAuth).statusCode()).isEqualTo(201);
+    assertThat(sendAs("PUT","/discover/file","abc",aliceAuth).statusCode()).isEqualTo(201);
+    var mount=grantFolder("discover",true);
+    String common="OPTIONS PROPFIND PROPPATCH REPORT SEARCH LOCK UNLOCK";
+    String member=common+" DELETE COPY MOVE";
+    String unmapped="OPTIONS PUT MKCOL LOCK";
+    verifyOptions(sendAs("OPTIONS","/","",aliceAuth),true,common+" ACL");
+    verifyOptions(sendAs("OPTIONS","/discover/","",aliceAuth),true,member+" ACL");
+    verifyOptions(sendAs("OPTIONS","/discover/file","",aliceAuth),false,member+" GET HEAD PUT");
+    verifyOptions(sendAs("OPTIONS","/discover/new","",aliceAuth),false,unmapped);
+    verifyOptions(shared("OPTIONS",mount,""),true,common);
+    verifyOptions(shared("OPTIONS",mount+"folder/",""),true,member);
+    verifyOptions(shared("OPTIONS",mount+"file",""),false,member+" GET HEAD PUT");
+    verifyOptions(shared("OPTIONS",mount+"new",""),false,unmapped);
+    var properties=propertySet(shared("PROPFIND",mount,"","Depth","0"));
+    assertThat(direct(properties,"displayname").getTextContent()).isEqualTo("discover");
+    var principal=HttpRequest.newBuilder(URI.create("https://127.0.0.1:"+port+"/team/api/v1/principals/"+alice+"/"))
+        .header("Authorization",aliceAuth).method("OPTIONS",HttpRequest.BodyPublishers.noBody()).build();
+    var options=http.send(principal,HttpResponse.BodyHandlers.ofString());
+    assertThat(options.statusCode()).isEqualTo(200);
+    assertThat(options.headers().allValues("DAV")).containsExactly("access-control");
+    assertThat(options.headers().allValues("Allow")).containsExactly("OPTIONS, PROPFIND, REPORT");
+    assertThat(sendAs("ACL","/discover/","<acl xmlns='DAV:'/>",aliceAuth).statusCode()).isEqualTo(200);
+    var revoked=shared("OPTIONS",mount,"");
+    assertThat(revoked.statusCode()).isEqualTo(404);
+    assertThat(revoked.headers().allValues("DAV")).isEmpty();
+  }
+
   @Test
   void optionsAndReportsRespectTargetKindsAndDownloadsUseASafeName()throws Exception{
     var file="/non-ascii-%E2%82%AC.exe";
@@ -286,6 +358,36 @@ class FileTreeIT {
   }
 
   @Test
+  void recursiveTransferChecksSourceValidatorsOnEveryIncludedMember()throws Exception{
+    String base="https://calendar.example/team/dav/";
+    for(String path:List.of("/source","/source/sub","/destination")){
+      var created=sendAs("MKCOL",path,"",aliceAuth);
+      assertThat(created.statusCode()).isEqualTo(201);
+      assertThat(created.headers().firstValue("Cache-Control").orElseThrow()).contains("no-store");
+      assertThat(created.headers().firstValue("Content-Location")).contains(base+path.substring(1)+"/");
+    }
+    String etag=sendAs("PUT","/source/sub/child","initial",aliceAuth)
+        .headers().firstValue("ETag").orElseThrow();
+    assertThat(sendAs("PUT","/destination/other","original",aliceAuth).statusCode()).isEqualTo(201);
+    for(String method:List.of("COPY","MOVE")){
+      var blocked=sendAs(method,"/source/","",aliceAuth,"Destination",base+"destination/","Depth","Infinity",
+          "If-None-Match","W/"+etag,"Overwrite","t");
+      blocked(blocked,base+"source/sub/child","412",null);
+      assertThat(sendAs("GET","/source/sub/child","",aliceAuth).body()).isEqualTo("initial");
+      assertThat(sendAs("GET","/destination/other","",aliceAuth).body()).isEqualTo("original");
+      assertThat(sendAs(method,"/source/","",aliceAuth,"Destination",base+"destination/","Overwrite","f")
+          .statusCode()).isEqualTo(412);
+    }
+    assertThat(sendAs("COPY","/source/","",aliceAuth,"Destination","/team/dav/shallow/",
+        "Depth","0","If-None-Match",etag).statusCode()).isEqualTo(201);
+    assertThat(sendAs("GET","/shallow/sub/child","",aliceAuth).statusCode()).isEqualTo(404);
+    assertThat(sendAs("OPTIONS","/missing/child","",aliceAuth).statusCode()).isEqualTo(404);
+    assertThat(sendAs("PROPFIND","/source/","",aliceAuth,"Depth","Infinity").body())
+        .contains("propfind-finite-depth");
+    assertThat(sendAs("DELETE","/source/","",aliceAuth,"Depth","Infinity").statusCode()).isEqualTo(204);
+  }
+
+  @Test
   void recursiveFailureNamesDeepestMemberAndRollsBackTheEntireTransfer()throws Exception{
     String base="https://calendar.example/team/dav/";
     for(String name:List.of("from","to")){
@@ -310,7 +412,7 @@ class FileTreeIT {
         """,UUID.class,alice,parent);
     String deep=base+"d/".repeat(127)+"dir/";
     for(String method:List.of("COPY","MOVE")){
-      blocked(sendAs(method,"/from/","",aliceAuth,"Destination",deep),deep+"file","414",null);
+      blocked(sendAs(method,"/from/","",aliceAuth,"Destination",deep),deep+"file","403",null);
       assertThat(jdbc.queryForObject("SELECT count(*) FROM public.file_nodes WHERE parent_id=?",Integer.class,parent))
           .isZero();
     }
@@ -402,8 +504,9 @@ class FileTreeIT {
         }
         output.write(42);
       }
-      assertThat(pending.get(30,java.util.concurrent.TimeUnit.SECONDS).statusCode())
-          .as(race).isEqualTo(race.equals("downgrade")?412:403);
+      var denied=pending.get(30,java.util.concurrent.TimeUnit.SECONDS);
+      assertThat(denied.statusCode()).as(race).isEqualTo(403);
+      if(race.equals("downgrade"))assertThat(denied.body()).contains("need-privileges","write");
       var after=sendAs("GET",file,"",aliceAuth);
       assertThat(after.body()).isEqualTo("second");
       assertThat(after.headers().firstValue("ETag")).isEqualTo(before.headers().firstValue("ETag"));
@@ -484,6 +587,184 @@ class FileTreeIT {
     if (headers.length > 0) builder.headers(headers);
     return http.send(builder.build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
   }
+  private static Element responseXml(HttpResponse<String> response,int status)throws Exception{
+    assertThat(response.statusCode()).as(response.request().method()).isEqualTo(status);
+    assertThat(response.headers().firstValue("Content-Type").orElseThrow()).startsWith("application/xml");
+    var factory=javax.xml.parsers.DocumentBuilderFactory.newDefaultNSInstance();
+    factory.setFeature(javax.xml.XMLConstants.FEATURE_SECURE_PROCESSING,true);
+    factory.setFeature("http://apache.org/xml/features/disallow-doctype-decl",true);
+    return factory.newDocumentBuilder().parse(new java.io.ByteArrayInputStream(
+        response.body().getBytes(StandardCharsets.UTF_8))).getDocumentElement();
+  }
+
+  private static Element propertySet(HttpResponse<String> response)throws Exception{
+    var root=responseXml(response,207);
+    var stat=direct(direct(root,"response"),"propstat");
+    assertThat(direct(stat,"status").getTextContent()).isEqualTo("HTTP/1.1 200 OK");
+    return direct(stat,"prop");
+  }
+
+  private static Element firstValue(Element wrapper,String ns,String key){
+    var matches=wrapper.getElementsByTagNameNS(ns,key);
+    assertThat(matches.getLength()).as(key).isOne();
+    return (Element)matches.item(0);
+  }
+
+  private static final String VALUE="  Été 🍎 /  旅  ";
+  private static final String MIXED="<x:label x:format='x:wide'>"+VALUE
+      +"<x:part xml:lang=''>nested</x:part>  after  </x:label>";
+
+  private static void verifyMixed(Element wrapper){
+    var value=firstValue(wrapper,"urn:probe","label");
+    assertThat(value.getFirstChild().getNodeValue()).isEqualTo(VALUE);
+    assertThat(value.getLastChild().getNodeValue()).isEqualTo("  after  ");
+    assertThat(value.getAttributeNS("urn:probe","format")).isEqualTo("x:wide");
+    assertThat(value.lookupNamespaceURI("x")).isEqualTo("urn:probe");
+    var part=firstValue(value,"urn:probe","part");
+    assertThat(part.getTextContent()).isEqualTo("nested");
+    assertThat(part.hasAttributeNS(javax.xml.XMLConstants.XML_NS_URI,"lang")).isTrue();
+    assertThat(part.getAttributeNS(javax.xml.XMLConstants.XML_NS_URI,"lang")).isEmpty();
+  }
+
+  @Test
+  void classThreePreservesPropertyInfosetsAndAllpropSelectionAcrossBindings()throws Exception{
+    String base="https://calendar.example/team/dav/";
+    var folder=sendAs("MKCOL","/tests","",aliceAuth);
+    assertThat(folder.statusCode()).isEqualTo(201);
+    assertThat(folder.headers().firstValue("Content-Location")).contains(base+"tests/");
+    String path="/tests/%C3%A9%20and%20%26%20%2B";
+    var first=sendAs("PUT",path,"initial",aliceAuth,"Content-Type","application/octet-stream");
+    String etag=first.headers().firstValue("ETag").orElseThrow();
+    var patch="<?xml version='1.0' encoding='UTF-16'?><propertyupdate xmlns='DAV:' xml:lang='fr' "
+        +"xmlns:x='urn:probe' xml:space='default'><set><prop><x:label>old</x:label></prop></set>"
+        +"<remove><prop><x:label/><x:absent/></prop></remove><set><prop>"+MIXED
+        +"<displayname>visible</displayname></prop></set></propertyupdate>";
+    var update=request(path,aliceAuth).header("Content-Type","text/xml;charset=UTF-16")
+        .method("PROPPATCH",HttpRequest.BodyPublishers.ofString(patch,StandardCharsets.UTF_16)).build();
+    var result=http.send(update,HttpResponse.BodyHandlers.ofString());
+    var updated=propertySet(result);
+    assertThat(updated.getElementsByTagNameNS("urn:probe","label").getLength()).isOne();
+    var read=sendAs("GET",path,"",aliceAuth);
+    assertThat(read.headers().firstValue("ETag")).contains(etag);
+    assertThat(read.body()).isEqualTo("initial");
+    var names=propertySet(sendAs("PROPFIND",path,"<propfind xmlns='DAV:'><propname/></propfind>",aliceAuth));
+    assertThat(firstValue(names,"urn:probe","label").getTextContent()).isEmpty();
+    assertThat(direct(names,"owner").getTextContent()).isEmpty();
+    String query="<propfind xmlns='DAV:'><allprop/></propfind>";
+    var expected=List.of("creationdate","displayname","getcontentlength","getcontenttype","getetag",
+        "getlastmodified","lockdiscovery","resourcetype","supportedlock");
+    for(String body:List.of("",query)){
+      var values=propertySet(sendAs("PROPFIND",path,body,aliceAuth,"Depth","infinity"));
+      assertThat(davChildren(values,null).stream().map(Element::getLocalName))
+          .containsExactlyInAnyOrderElementsOf(expected);
+      verifyMixed(values);
+      assertThat(firstValue(values,"urn:probe","label").getAttributeNS(javax.xml.XMLConstants.XML_NS_URI,"lang"))
+          .isEqualTo("fr");
+      assertThat(direct(values,"getetag").getTextContent()).isEqualTo(etag);
+      assertThat(direct(values,"getlastmodified").getTextContent())
+          .isEqualTo(read.headers().firstValue("Last-Modified").orElseThrow())
+          .matches("[A-Z][a-z]{2}, [0-9]{2} [A-Z][a-z]{2} [0-9]{4} [0-9]{2}:[0-9]{2}:[0-9]{2} GMT");
+      assertThat(direct(values,"displayname").getTextContent()).isEqualTo("visible");
+      var scopes=davChildren(direct(values,"supportedlock"),"lockentry");
+      assertThat(scopes.stream().map(e->direct(direct(e,"lockscope"),null).getLocalName()))
+          .containsExactlyInAnyOrder("shared","exclusive");
+      for(var scope:scopes)direct(direct(scope,"locktype"),"write");
+    }
+    var withOwner=query.replace("<allprop/>","<allprop/><include><owner/></include>");
+    assertThat(direct(propertySet(sendAs("PROPFIND",path,withOwner,aliceAuth,"Depth","1")),"owner")
+        .getTextContent()).endsWith("/principals/"+alice+"/");
+    var subtree=responseXml(sendAs("PROPFIND","/tests/","",aliceAuth,"Depth","1"),207);
+    assertThat(davChildren(subtree,"response").stream().map(e->direct(e,"href").getTextContent()))
+        .containsExactlyInAnyOrder(base+"tests/",base+path.substring(1));
+    for(String depth:List.of("0","infinity")){
+      var to="/copied-"+depth+"/";
+      assertThat(sendAs("COPY","/tests/","",aliceAuth,"Depth",depth,"Destination",base+to.substring(1))
+          .statusCode()).isEqualTo(201);
+      assertThat(sendAs("GET",to+path.substring(7),"",aliceAuth).statusCode()).isEqualTo(depth.equals("0")?404:200);
+    }
+    assertThat(sendAs("COPY",path,"",aliceAuth,"Destination","/team/dav/copied","Depth","1")
+        .statusCode()).isEqualTo(201);
+    assertThat(sendAs("MOVE","/copied","",aliceAuth,"Destination",base+"moved","Depth","0")
+        .statusCode()).isEqualTo(201);
+    verifyMixed(propertySet(sendAs("PROPFIND","/moved","",aliceAuth,"Depth","0")));
+    assertThat(sendAs("PUT","/moved","replacement",aliceAuth).statusCode()).isEqualTo(204);
+    verifyMixed(propertySet(sendAs("PROPFIND","/moved","",aliceAuth,"Depth","0")));
+    assertThat(sendAs("GET",path,"",aliceAuth).body()).isEqualTo("initial");
+    for(String invalid:List.of("relative","/team/dav/../bad","/team/dav/%2E/child",
+        "https://other.example/team/dav/other","//other.example/team/dav/other","/team/dav/other?key=value")){
+      assertThat(sendAs("COPY",path,"",aliceAuth,"Destination",invalid).statusCode()).isIn(400,403);
+    }
+    assertThat(sendAs("PROPFIND","/tests/","",aliceAuth,"Depth","infinity").body()).contains("propfind-finite-depth");
+    assertThat(sendAs("PUT","/tests/","",aliceAuth).statusCode()).isEqualTo(405);
+  }
+
+  @Test
+  void classThreeEmptyLocksPreserveOwnersAndOnlyExplicitRefreshChangesExpiry()throws Exception{
+    var path="/empty";
+    var info="<lockinfo xmlns='DAV:' xmlns:x='urn:probe' xml:lang='fr'><locktype><write/></locktype>"
+        +"<lockscope><exclusive/></lockscope><owner>"+MIXED+"</owner></lockinfo>";
+    var created=sendAs("LOCK",path,info,aliceAuth,"Timeout","Second-300","Depth","0");
+    var discovery=direct(responseXml(created,201),"lockdiscovery");
+    var locked=direct(discovery,"activelock");
+    var holder=direct(locked,"owner");
+    verifyMixed(holder);
+    assertThat(holder.getAttributeNS(javax.xml.XMLConstants.XML_NS_URI,"lang")).isEqualTo("fr");
+    String root="https://calendar.example/team/dav/empty";
+    assertThat(direct(direct(locked,"lockroot"),"href").getTextContent()).isEqualTo(root);
+    var token=direct(direct(locked,"locktoken"),"href").getTextContent();
+    assertThat(created.headers().firstValue("Lock-Token")).contains("<"+token+">");
+    var sql="SELECT expires_at FROM public.file_locks WHERE holder=?";
+    var expiry=jdbc.queryForObject(sql,java.sql.Timestamp.class,alice);
+    assertThat(sendAs("GET",path,"",aliceAuth).body()).isEmpty();
+    var value=propertySet(sendAs("PROPFIND",path,"",aliceAuth,"Depth","0"));
+    verifyMixed(direct(value,"lockdiscovery"));
+    assertThat(direct(value,"getcontentlength").getTextContent()).isEqualTo("0");
+    assertThat(direct(value,"resourcetype").getChildNodes().getLength()).isZero();
+    assertThat(sendAs("MKCOL",path,"",aliceAuth,"If","(<"+token+">)").statusCode()).isEqualTo(405);
+    assertThat(sendAs("LOCK",path,"",aliceAuth).statusCode()).isEqualTo(400);
+    assertThat(sendAs("LOCK","/never","",aliceAuth).statusCode()).isEqualTo(400);
+    assertThat(sendAs("GET","/never","",aliceAuth).statusCode()).isEqualTo(404);
+    assertThat(jdbc.queryForObject(sql,java.sql.Timestamp.class,alice)).isEqualTo(expiry);
+    var refresh=sendAs("LOCK",path,"",aliceAuth,"If","(<"+token+">)","Timeout","Second-600");
+    verifyMixed(responseXml(refresh,200));
+    assertThat(refresh.headers().firstValue("Lock-Token")).isEmpty();
+    assertThat(jdbc.queryForObject(sql,java.sql.Timestamp.class,alice)).isAfter(expiry);
+    assertThat(sendAs("UNLOCK",path,"",aliceAuth,"Lock-Token","<"+token+">").statusCode()).isEqualTo(204);
+    var unlocked=sendAs("GET",path,"",aliceAuth);
+    assertThat(unlocked.statusCode()).isEqualTo(200);
+    assertThat(unlocked.body()).isEmpty();
+    assertThat(sendAs("OPTIONS",path,"",aliceAuth,"If","(<"+token+">)").statusCode()).isEqualTo(412);
+  }
+
+  @Test
+  void classThreeLocksFollowScopesAndTruncatedSearchNeverDuplicatesArbiter()throws Exception{
+    var file="/source";
+    assertThat(sendAs("PUT",file,"x",aliceAuth).statusCode()).isEqualTo(201);
+    var source=sendAs("LOCK",file,LOCK_INFO,aliceAuth).headers().firstValue("Lock-Token").orElseThrow();
+    assertThat(sendAs("COPY",file,"",aliceAuth,"Destination","/team/dav/temporary").statusCode()).isEqualTo(201);
+    assertThat(sendAs("DELETE","/temporary","",aliceAuth).statusCode()).isEqualTo(204);
+    assertThat(sendAs("MKCOL","/a/","",aliceAuth).statusCode()).isEqualTo(201);
+    var target=sendAs("LOCK","/a/",LOCK_INFO,aliceAuth).headers().firstValue("Lock-Token").orElseThrow();
+    String folded="</team/dav/source> ("+source+") </team/dav/a/> ("+target+")";
+    assertThat(sendAs("MOVE",file,"",aliceAuth,"Destination","/team/dav/a/item","If",folded)
+        .statusCode()).isEqualTo(201);
+    var prop=propertySet(sendAs("PROPFIND","/a/item","",aliceAuth,"Depth","0"));
+    var discovery=direct(direct(prop,"lockdiscovery"),"activelock");
+    assertThat("<"+direct(direct(discovery,"locktoken"),"href").getTextContent()+">").isEqualTo(target);
+    assertThat(sendAs("PUT","/a/item","ignored",aliceAuth,"If","("+source+")").statusCode()).isEqualTo(412);
+    assertThat(sendAs("PUT","/a/item","new",aliceAuth,"If","("+target+")").statusCode()).isEqualTo(204);
+    assertThat(sendAs("UNLOCK","/a/item","",aliceAuth,"Lock-Token",target).statusCode()).isEqualTo(204);
+    var query="<searchrequest xmlns='DAV:'><basicsearch><select><prop><displayname/></prop></select>"
+        +"<from><scope><href/><depth>1</depth></scope></from><orderby><order><prop><displayname/></prop>"
+        +"</order></orderby><limit><nresults>1</nresults></limit></basicsearch></searchrequest>";
+    var result=responseXml(sendAs("SEARCH","/a/",query,aliceAuth),207);
+    var responses=davChildren(result,"response");
+    assertThat(responses).hasSize(2);
+    assertThat(direct(responses.getFirst(),"href").getTextContent()).endsWith("/a/item");
+    assertThat(direct(responses.getLast(),"href").getTextContent()).endsWith("/a/");
+    assertThat(direct(responses.getLast(),"status").getTextContent()).contains("507");
+  }
+
   @Test
   void unhandledBodiesNeverMutateTheNamespaceAndAuthorizationPrecedesConditions()throws Exception{
     assertThat(sendAs("MKCOL","/docs/","",aliceAuth).statusCode()).isEqualTo(201);
@@ -525,6 +806,21 @@ class FileTreeIT {
     assertThat(sendAs("GET",path,"",aliceAuth).headers().firstValue("Content-Type")).contains(media);
     assertThat(sendAs("PROPFIND",path,"<propfind xmlns='DAV:'><prop><getcontenttype/></prop></propfind>",
         aliceAuth,"Depth","0").body()).contains(">"+media+"<");
+    var malformed="<set><prop><displayname>wrong<x xmlns='urn:tag'/></displayname></prop></set>";
+    assertThat(sendAs("PROPPATCH",path,"<propertyupdate xmlns='DAV:'>"+malformed+"</propertyupdate>",
+        aliceAuth).statusCode()).isEqualTo(400);
+    assertThat(sendAs("MKCOL","/never/","<mkcol xmlns='DAV:'>"+malformed+"</mkcol>",
+        aliceAuth,"Content-Type","application/xml").statusCode()).isEqualTo(400);
+    assertThat(sendAs("PROPFIND","/never/","",aliceAuth,"Depth","0").statusCode()).isEqualTo(404);
+    var coded=sendAs("PUT",path,"compressed",aliceAuth,"Content-Encoding","gzip");
+    assertThat(coded.statusCode()).isEqualTo(415);
+    assertThat(coded.headers().firstValue("Accept-Encoding")).contains("identity");
+    assertThat(sendAs("GET",path,"",aliceAuth).body()).isEqualTo("abc");
+    var session=upload("encoded",3);
+    assertThat(api("PATCH",session,"xyz","Upload-Offset","0","Content-Encoding","gzip")
+        .statusCode()).isEqualTo(415);
+    assertThat(api("HEAD",session,"").headers().firstValue("Upload-Offset")).contains("0");
+    assertThat(api("DELETE",session,"").statusCode()).isEqualTo(204);
     for(String bad:List.of("text<allprop/>","<prop>text<getetag/></prop>",
         "<allprop>text</allprop>","<propname>text</propname>",
         "<allprop/><include><owner>value</owner></include>")){
@@ -1487,6 +1783,61 @@ class FileTreeIT {
     var missing=sendAs("OPTIONS","/arbiters/unmapped","",aliceAuth);
     assertThat(missing.headers().firstValue("DASL")).isEmpty();
     assertThat(missing.headers().firstValue("Allow").orElseThrow()).contains("MKCOL","PUT","LOCK");
+  }
+
+  @Test
+  void generatedSearchResultsAgreeWithIndependentNumericAndOrderingModel()throws Exception{
+    String root="/model/";
+    String absolute="https://calendar.example/team/dav/model/";
+    assertThat(sendAs("MKCOL",root,"",aliceAuth).statusCode()).isEqualTo(201);
+    record Fixture(String name,Integer bytes){}
+    var fixtures=List.of(new Fixture("left",2),new Fixture("right",2),new Fixture("small",0),
+        new Fixture("large",10),new Fixture("folder/",null));
+    for(var f:fixtures){
+      var created=f.bytes()==null?sendAs("MKCOL",root+f.name(),"",aliceAuth):
+          sendAs("PUT",root+f.name(),"a".repeat(f.bytes()),aliceAuth);
+      assertThat(created.statusCode()).isEqualTo(201);
+    }
+    var order=java.util.Comparator.comparing(Fixture::bytes,java.util.Comparator.nullsFirst(Integer::compare))
+        .thenComparing(Fixture::name);
+    String length="<prop><getcontentlength/></prop>";
+    String query="<searchrequest xmlns='DAV:'><basicsearch><select><prop><displayname/></prop></select>"
+        +"<from><scope><href>model/</href><depth>1</depth></scope></from><where>%s</where>"
+        +"<orderby><order>"+length+"%s</order><order><prop><displayname/></prop>%s</order></orderby>"
+        +"<limit><nresults>%d</nresults></limit></basicsearch></searchrequest>";
+    // Each method has its own independently written expected predicate.
+    for(String operator:List.of("eq","lt","lte","gt","gte")){
+      for(boolean descending:List.of(false,true))for(int limit:List.of(1,10)){
+        String expr="<"+operator+">"+length+"<literal>2</literal></"+operator+">";
+        var expected=fixtures.stream().filter(f->f.bytes()!=null&&switch(operator){
+          case "eq" -> f.bytes()==2;
+          case "lt" -> f.bytes()<2;
+          case "lte" -> f.bytes()<=2;
+          case "gt" -> f.bytes()>2;
+          case "gte" -> f.bytes()>=2;
+          default -> throw new AssertionError(operator);
+        }).sorted(descending?order.reversed():order).map(f->absolute+f.name()).toList();
+        String dir=descending?"<descending/>":"<ascending/>";
+        var result=responseXml(sendAs("SEARCH","/",query.formatted(expr,dir,dir,limit),aliceAuth),207);
+        var rows=davChildren(result,"response");
+        int count=Math.min(limit,expected.size());
+        assertThat(rows).hasSize(count+(count<expected.size()?1:0));
+        assertThat(rows.subList(0,count).stream().map(r->direct(r,"href").getTextContent()))
+            .as("%s descending %s limit %d",operator,descending,limit)
+            .containsExactlyElementsOf(expected.subList(0,count));
+        if(count<expected.size()){
+          assertThat(direct(rows.getLast(),"status").getTextContent()).contains("507");
+          assertThat(direct(rows.getLast(),"href").getTextContent()).isEqualTo("https://calendar.example/team/dav/");
+        }
+      }
+    }
+    String defined="<is-defined>"+length+"</is-defined>";
+    for(String broken:List.of(query.formatted(defined,"","",4).replace("<getcontentlength/>",
+        "<getcontentlength>malformed</getcontentlength>"),
+        query.formatted(defined,"","",4).replace("<displayname/>","<displayname><nested/></displayname>"),
+        query.formatted(defined,"<ascending><bad/></ascending>","",4))){
+      assertThat(sendAs("SEARCH","/",broken,aliceAuth).statusCode()).isEqualTo(422);
+    }
   }
 
   @Test

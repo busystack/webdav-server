@@ -2,7 +2,7 @@
 
 This tracks the development candidate. A row maps an obligation to a test
 and describes its scope. Use the CI run for the exact commit as the pass
-record. Missing rows and partial coverage remain open for release review.
+record. The archive identifies the exact common library, application and backend.
 
 Run `./mvnw clean verify` with the staged common repository as described in
 the README. `FileTreeIT` runs an HTTPS server at /team with
@@ -121,18 +121,18 @@ The same run passed 13 filesystem and 14 Garage integration tests and
 two-process recovery on a shared filesystem volume.
 
 qualification/storage/replicas.py exercises shared storage, writer and quota
-races, durable locks and interrupted publication over HTTPS. Further evidence
-is needed for every transfer and cleanup boundary, expiry, all SEARCH
-grammar and ACL rules, Class 3, and the complete
-normative and errata review. Keep a single Digest instance. Automatic
+races, durable locks and interrupted publication over HTTPS. The transition
+table below identifies the scope of each storage check. Keep a single Digest
+instance. Automatic
 failover, DeltaV and binding methods are outside the advertised service.
 
 ## Publication and protocol regression coverage
 
 [The requirements table](requirements.tsv) maps focused assertions to the code that
 enforces each rule. An implemented row identifies an executable check. Consult
-the workflow for the exact revision, staged common digest and outcome. Partial
-rows still need broader qualification. The table does not certify conformance.
+the workflow for the exact revision, staged common digest and outcome.
+The mappings distinguish local implementation from execution on a particular
+source and artifact. A release decision requires those execution records.
 
 During streaming the service releases the database transaction. Publication
 locks both accounts in UUID order and checks the writer's external policy and
@@ -145,3 +145,147 @@ The server rolls back a recursive transfer on the first failed member. This
 preserves the original namespace and prevents a partially replaced destination.
 The 207 identifies the failed URL and its status. Recursive LOCK also reports
 the dependent collection with 424, as required by its different semantics.
+
+## Durable state and interruption points
+
+These boundaries describe the required state **immediately before and after**
+each transition. Every row spans both backends unless the operation names a
+backend. PostgreSQL is the authority for references, revision order, sharing and
+reservations. A visible storage key by itself confers no permission to read.
+A test name identifies where to inspect the assertion. The qualification
+archive records which checks ran on a given source and artifact. A design
+invariant alone supplies no crash-test evidence.
+
+| Operation and implementation | Stop before transition | Stop after transition and safe retry | Check |
+| --- | --- | --- | --- |
+| FileAccess.open, FileTree.root and checkPublication | No object or charge | Locked actor, owner and mount checked. A failed ticket transaction rolls back all effects. | streamedSharedPutRevalidatesTheWriterAfterStaging |
+| FileTree.prepare and reserve | Uncommitted quota and staging row disappear together | One STAGING row owns its exact charge. The original path, version and parent remain authoritative. | interruptedPostgresCommitPreservesOldBytesHistoryAndIndependentReservations |
+| Unknown-length PUT block charge | Previous staged size stands | Committed bytes and reservation grow by exactly one chunk. A later failure releases this key's accumulated bytes. | qualification/storage/replicas.py |
+| FileTree.protectStage and writeStage | No writer can publish without its committed key | The lease blocks collection. A late completion missing its lease leaves a cleanup marker and fails. | cleanupCannotRetireAWriterWaitingForItsFirstFullBlock, lateCompletionAfterLossOfWriterLeaseRequeuesTheExactKey |
+| LocalBlobs.write create and block writes | No directory entry | Only a private UUID.part can be incomplete. Short input, capacity loss or an I/O error prevents publication. | scripts/verify-package.sh DiskPressure |
+| Local file force | The staging file may be incomplete or volatile | Data has been forced, with no visible database version yet. | LocalBlobs.write, filesystem qualification |
+| Hard-link creation | Only the private temporary entry exists | The immutable UUID and temporary entry can coexist. A collision never replaces the original file. | scripts/verify-package.sh DiskPressure |
+| Temporary unlink and directory force | Either directory entry may require cleanup | No publication starts before the directory force returns. Cleanup retries both names and forces the directory. | scripts/verify-package.sh DiskPressure |
+| S3 empty-object conditional PUT | No bytes published | The immutable key still requires length and SHA-256 verification. | GarageIT.streamConditionLockAndRetainedQuota |
+| S3 CreateMultipartUpload | A database staging row already owns the key | Even if the caller loses the upload ID, cleanup lists multipart uploads by exact key. | cleanupRecoversAnUnrecordedMultipartIdWithoutTouchingAnotherUpload |
+| S3 UploadPart | Only previously uploaded parts may exist | No partial object is published. In-process failure attempts abort. Crash cleanup and the bucket expiry policy cover unrecorded uploads. | GarageIT.streamConditionLockAndRetainedQuota |
+| S3 CompleteMultipartUpload and abort | Parts can still require abort | An uncertain outcome may leave either parts or a whole private object. Reap both forms against the same key. | cleanupRecoversAnUnrecordedMultipartIdWithoutTouchingAnotherUpload |
+| S3 verification GET | No database publication | Length and SHA-256 must match the submitted stream. ETags have no role in this comparison. | GarageIT.streamConditionLockAndRetainedQuota |
+| tus creation and claim | No advanced offset | One owner and lease per upload, with a 15-minute reclaim window and fixed one-day deadline. Active competitors receive 409. | durableOffsetsConcurrentPatchAndSeparateConditionalPublication |
+| PATCH staging | A fresh segment owns zero bytes of reservation | Its content remains private until the segment and new offset commit together. | cleanupCannotRetireAWriterWaitingForItsFirstFullBlock |
+| PATCH offset commit | An uncommitted offset rolls back. The caller queries HEAD before retrying. | A lost reply cannot orphan the committed segment. Uploads.failed waits on the upload row and checks the durable segment independently of lease ownership. | acknowledgedSegmentSurvivesLostCommitReplyAndRetry |
+| tus publication assembly | The original reservation and segments remain private | The new key is initially uncharged. Every segment must supply its stored length and digest. Failure discards only the assembly key. | durableOffsetsConcurrentPatchAndSeparateConditionalPublication, qualification/storage/freshness.py |
+| Final ticket, condition, ACL and lock checks | No effects committed | All effects still roll back until the common publication transaction commits. Concurrent replacement, revocation or lock acquisition rejects publication. | streamedSharedPutRevalidatesTheWriterAfterStaging, qualification/storage/replicas.py |
+| Publication transfer, version, current pointer, quota and sync revision | The old representation, charge, ETag and token remain authoritative | The transaction makes all changes visible together. A lost response requires checking GET or HEAD and an appropriate validator before retry. | interruptedPostgresCommitPreservesOldBytesHistoryAndIndependentReservations |
+| tus forget, termination and expiry | The ticket owns the reservation | Exactly one STAGING to CLEANUP transition releases outstanding bytes. Published content survives duplicate compensation. Segment deadlines make private content reclaimable. | acknowledgedSegmentSurvivesLostCommitReplyAndRetry |
+| COPY, MOVE, overwrite and recursive DELETE | Any rejected member rolls back every binding, lock and charge | COPY creates a separately charged reference. MOVE and restoration track the new URL dates and DELETE keeps retained versions. | recursiveFailureNamesDeepestMemberAndRollsBackTheEntireTransfer, namespaceReplacementRefreshesDatesWithoutChangingStoredRevisionHistory |
+| Version and trash restoration | The previous version or trash entry remains | New references and changes commit with the corresponding charge. | historyRestoreAndTrashPurgeKeepCopiesAlive |
+| Download selection and pin | A concurrent purge can prevent selection | The lease protects the selected object across response streaming and scanning. Active processes renew only their own leases. | purgeAndCleanupProtectAnOpenStreamThroughLeaseRenewal |
+| Purge and release | Every retained reference stays charged | Only unreferenced keys become eligible. An independent copy still pins its object. | historyRestoreAndTrashPurgeKeepCopiesAlive |
+| Lease expiration and physical GC | An unexpired reader or writer blocks removal | Crashed streams cease renewal. A stale marker may be retried even if removal already succeeded. | readLeaseProtectsPurgedContentAndCleanupReplaysAfterPhysicalRemoval |
+| Collector acknowledgment | A timeout retains the durable retry marker | Deletion compares the PostgreSQL row version so a requeued late writer cannot lose its retry. | lateCompletionAfterLossOfWriterLeaseRequeuesTheExactKey |
+| Quiesced dump and tar creation | Applications on all hosts must be stopped. A partial file is insufficient for restore. | Only the validated ordered PUBLISHED inventory is exported, excluding unfinished uploads. | scripts/verify-package.sh |
+| DB restore, manifest validation, credential invalidation | A producer failure or mismatch closes the transaction without COMMIT | Pending changes remain private while both archives, lengths, hashes, references and logical quota are checked. | scripts/verify-package.sh |
+| Isolated filesystem extraction or S3 upload and verification | No recovery transaction has committed | Any incomplete or uncertain target stays offline. Retry with fresh volumes or a fresh bucket. | scripts/verify-package.sh, scripts/verify-storage.sh --verify-package |
+| Restore COMMIT | Connection loss rolls back before commit | Credentials, sessions, locks, tokens and reservations are retired together. Only offline verification and recovery can re-enable users. | scripts/verify-package.sh, scripts/verify-browser.sh |
+
+### Resource and privilege coverage
+
+FileAccess models a protected owner with all supported privileges. Folders
+can be shared through an ordered direct or group grant. A recipient gets
+read, or read and write. The six abstract leaves describe these aggregates.
+Neither the leaf names nor a grant of unlock or ACL administration alone
+can be used to widen the coarse sharing model. LOCK ownership and the owner's
+separate unlock capability remain independent of write authorization.
+The independent hierarchy fixture checks both resource kinds through both
+namespaces and compares every child and abstract marker.
+
+A mounted sync cursor identifies an issued internal token, the recipient,
+the mount and its access epoch. Replaying a page checks that a historical
+member still resolves under the same parent and name before looking up
+current properties. A member moved outside the mount causes a fresh-sync
+error. The ordinary incremental feed still returns a tombstone without
+disclosing the new location. The account-disable and recovery triggers
+remove affected checkpoints even if the same revision number recurs.
+
+## File profile and independent acceptance
+
+The scope of the file profile is the authenticated personal tree and each
+visible shared folder. RFC 4918 classes 1, 2 and 3 cover these trees.
+An OPTIONS response describes the methods implemented at that kind of
+resource. Effective privileges still govern each invocation. An unrelated
+account sees its own personal tree. An unknown mount returns 404. The
+separate read-only directory advertises access-control and implements
+OPTIONS, PROPFIND and REPORT. It offers no file authoring, sync or locks.
+
+| Resource type | Expected behavior | Independent check |
+| --- | --- | --- |
+| Personal root | ACL, authoring of children, locks, SEARCH and sync. The root has no parent to unbind and cannot move outside the account. | optionsClassesAndMethodsAreExactPerResourceAndMount |
+| Mounted root | Shared children and inherited access. Editing the owner ACL and detaching the root are unavailable. | writeAggregateIsCompleteAndOnlyConcreteGrantsAuthorizeWrites |
+| Descendant collection | COPY Depth 0 or infinity. MOVE and DELETE cover the subtree. PROPFIND accepts 0 and 1. | recursiveTransferChecksSourceValidatorsOnEveryIncludedMember |
+| File | GET, HEAD and PUT agree with live properties. The service has no language negotiation. An unknown or unused language property is absent. | typedXmlRequestsRejectMixedProtocolTextAndHonorCharsetAndExtensions |
+| Unmapped immediate child | OPTIONS, PUT, MKCOL and LOCK. LOCK creates an ordinary zero-byte file with a lease. | classThreeEmptyLocksPreserveOwnersAndOnlyExplicitRefreshChangesExpiry |
+| Existing principal | Search and expansion use the visibility of the current account. Related lookups share a database snapshot. | expandsOnlyAuthorizedHrefsAndRestrictsPrincipalSearch |
+| API uploads, history, trash and account management | These endpoints retain their own method, representation and authentication contracts. They never acquire DAV capability tokens from the file tree. | durableOffsetsConcurrentPatchAndSeparateConditionalPublication and historyRestoreAndTrashPurgeKeepCopiesAlive |
+
+### Changes from RFC 2518
+
+The [RFC 4918 Appendix F](https://www.rfc-editor.org/rfc/rfc4918#appendix-F)
+checks below supplement the method rows in requirements.tsv.
+
+* The namespace checks cover both simple-reference forms on input. Each
+  multistatus uses absolute canonical response hrefs. Generated destination
+  names are checked under the owner and mount locks. The server never treats
+  a nested path failure as an overlong request target.
+* The property fixture uses a separate namespace-aware DOM reader and
+  independent lists of expected names. It checks inherited and reset
+  language, whitespace, QNames, arbitrary mixed data, the UTF-16 BOM,
+  empty-body allprop, include, propname and explicit unknown properties.
+  COPY and MOVE reject the obsolete propertybehavior body. A user-set
+  displayname follows the resource. An unset label falls back to the stored
+  member name for both the personal and mounted URLs.
+* Failure checks cover authorization before conditions, a single conditional
+  field containing multiple alternatives, direct and descendant HTTP
+  validators, method-specific status codes, atomic error responses and
+  expired tokens. File namespace methods other than GET and HEAD return
+  no-store. The GET date and property use the same IMF-fixdate value.
+* The lock fixture distinguishes a lock creator from the opaque DAV:owner
+  value. A successful refresh extends only the named lock and returns all
+  covering locks. Parent scopes follow membership, source locks are never
+  copied, and a removed lock root discharges the corresponding lease.
+  Shared grants receive distinct token URNs. Only an explicit refresh can
+  extend a lease.
+
+The application provides RFC 7616 SHA-256 Digest on the TLS connector.
+independentDigestClientAndBasicSeeTheSameAuthorizedProperties invokes curl
+over the fixture CA and compares its authenticated result with a separate
+Basic request. The installed browser fixture also checks OPTIONS for each
+credential type. The replica fixture exercises Basic with Digest disabled
+on the secondary process. The profile describes application support even
+when an operator disables one credential mechanism.
+
+### Applicability and errata
+
+* [Verified EID 1068](https://www.rfc-editor.org/errata/eid1068) concerns
+  a continued If field in an example. One field with multiple tagged lists
+  is tested as distinct from two separate headers. [EID 1430](https://www.rfc-editor.org/errata/eid1430)
+  restores the MKCOL obligation. [EID 1519](https://www.rfc-editor.org/errata/eid1519)
+  limits the response-prefix rule to multistatus. The service applies an
+  additional origin and authorized-root check to Destination.
+* Held EIDs 1207, 1371 and 1635 clarify a lock-root URL, property update
+  instructions and membership respectively. Reported EIDs 4431, 4435 and
+  4440 are tracked separately from verified corrections. This profile uses
+  the §15 live-property definitions, 404 for a missing COPY source, and
+  replacement at the exact Destination URL rather than appending a name.
+* The service never produces a redirect within a multistatus. The §13.2
+  redirect location rule therefore has no active sender case. Client-only
+  rules about retries, user interaction, proxies and redirect handling
+  apply to the independent clients. No legacy lock-null behavior or
+  opaquelocktoken generation is selected. POST has no generic file action.
+  The query profile exposes only its installed search operators.
+* Group-based authorization and direct grants have the same coarse roles.
+  The ACL forbids inversion and denial, so deny ordering and deny conflicts
+  cannot arise. No mutable mandatory-principal list is configured. The
+  protected owner remains in place after replacement. A disabled account
+  is never returned as a searchable principal. A referenced but unavailable
+  principal receives an individual 404 in an ACL principal report.

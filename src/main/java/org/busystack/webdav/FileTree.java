@@ -71,6 +71,17 @@ class FileTree {
     return access.directory(owner);
   }
 
+  // Directory visibility depends on both grants and group membership. The
+  // principal routes do not take a tree lock, so use a single database view
+  // through the last expansion. Start it after consuming the bounded body.
+  @org.springframework.transaction.annotation.Transactional(
+      isolation=org.springframework.transaction.annotation.Isolation.REPEATABLE_READ)
+  PrincipalDirectory.Result principalRead(UUID actor,
+      java.util.function.Function<PrincipalDirectory,PrincipalDirectory.Result> render){
+    requireCurrent(actor);
+    return render.apply(directory(actor));
+  }
+
   String rawPath(String href) {
     return DavUris.rawPath(href,deployment.publicBaseUrl());
   }
@@ -230,8 +241,8 @@ class FileTree {
   }
 
   private void checkPublication(Node root,Target target,List<String> path,HttpServletRequest r) {
-    if(target.parent()==null||r.getRequestURI().endsWith("/")||target.node()!=null&&target.node().folder())
-      throw new DavException(409,null);
+    if(target.node()!=null&&target.node().folder())throw new DavException(405,null);
+    if(target.parent()==null||r.getRequestURI().endsWith("/"))throw new DavException(409,null);
     checkPath(path,false);
     var tokens=evaluate(root,path,r,target.node(),true);
     requireTokens(target.node()==null?target.parent():target.node(),tokens);
@@ -293,7 +304,9 @@ class FileTree {
     if(!ticket.parent().equals(target.parent().id())
         ||!Objects.equals(ticket.node(),target.node()==null?null:target.node().id())
         ||!Objects.equals(ticket.version(),target.node()==null?null:target.node().version()))
-      throw new DavException(412,null);
+      // An unconditional DAV request cannot receive 412 (RFC 4918 §12.1).
+      // The separate publish API has its own stored target precondition.
+      throw new DavException("POST".equals(r.getMethod())?412:409,null);
     if(db.update("""
         UPDATE public.file_objects SET state='PUBLISHED',checksum=?,deadline=NULL
         WHERE id=? AND owner_id=? AND bytes=? AND state='STAGING' AND deadline>clock_timestamp()
@@ -426,9 +439,17 @@ class FileTree {
   }
 
   record Capabilities(List<String> methods,boolean collection){}
-  Capabilities capabilities(UUID owner,List<String> path) {
+  Capabilities capabilities(UUID owner,List<String> path,HttpServletRequest request) {
     return tx.execute(status->{
-      Node current=lookup(root(owner),path).node();
+      var root=root(owner);
+      Node current;
+      try{current=lookup(root,path).node();}
+      catch(DavException missing){
+        if(missing.status()!=409)throw missing;
+        if(request!=null)throw new DavException(404,null);
+        return new Capabilities(List.of("OPTIONS"),false);
+      }
+      if(request!=null)evaluate(root,path,request,current,true);
       if(current==null)return new Capabilities(List.of("OPTIONS","PUT","MKCOL","LOCK"),false);
       return new Capabilities(FileProperties.methods(current.folder(),path.isEmpty(),access.anchor()!=null),current.folder());
     });
@@ -451,15 +472,25 @@ class FileTree {
     });
   }
 
+  // DAV:displayname is #PCDATA. Extension elements are allowed in
+  // structural commands but never in this live value (§§15.2, 17).
+  private static String displayLabel(byte[] data){
+    if(data==null)return null;
+    var value=parse(data);
+    if(!children(value).isEmpty())throw new DavException(400,null);
+    return scalarText(value);
+  }
+
   byte[] patch(UUID owner,List<String> path,HttpServletRequest r,PropertyUpdate updates){
     return tx.execute(status->{
       var root=root(owner);var target=existing(root,path);
       var node=target.node();
       requireTokens(node,evaluate(root,path,r,node,true));
       if(updates.accepted()){
+        for(var edit:updates.edits())if(edit.name().equals(d("displayname")))displayLabel(edit.xml());
         var values=updates.apply(PropertyUpdate.decode(node.dead()));
         var encoded=PropertyUpdate.encode(values);
-        String label=values.containsKey(d("displayname"))?scalarText(parse(values.get(d("displayname")))):null;
+        String label=displayLabel(values.get(d("displayname")));
         db.update("UPDATE public.file_nodes SET dead=?,label=? WHERE id=?",encoded,label,node.id());
         if(target.parent()!=null)change(target.parent(),target.name(),node.id(),node.version());
       }
@@ -478,7 +509,7 @@ class FileTree {
       if(!properties.isEmpty()){
         var label=properties.get(d("displayname"));
         db.update("UPDATE public.file_nodes SET dead=?,label=? WHERE id=?",
-            PropertyUpdate.encode(properties),label==null?null:scalarText(parse(label)),id);
+            PropertyUpdate.encode(properties),displayLabel(label),id);
       }
       change(target.parent(),target.name(),id,null);
     });
@@ -490,7 +521,7 @@ class FileTree {
       var node=target.node();
       if(target.parent()==null)throw new DavException(403,null);
       if(node.folder()&&r.getHeader("Depth")!=null
-          &&!Collections.list(r.getHeaders("Depth")).equals(List.of("infinity")))throw new DavException(400,null);
+          &&(Collections.list(r.getHeaders("Depth")).size()!=1||!"infinity".equalsIgnoreCase(r.getHeader("Depth"))))throw new DavException(400,null);
       var tokens=evaluate(root,path,r,node,true);
       remove(target,tokens);
     });
@@ -541,25 +572,33 @@ class FileTree {
   boolean transfer(UUID owner,List<String> source,HttpServletRequest r){
     boolean move="MOVE".equals(r.getMethod());
     if(Collections.list(r.getHeaders("Destination")).size()!=1
-        ||Collections.list(r.getHeaders("Depth")).size()>1
         ||Collections.list(r.getHeaders("Overwrite")).size()>1)throw new DavException(400,null);
-    var dest=path(r.getHeader("Destination"));
+    final List<String> dest;
+    try{dest=path(r.getHeader("Destination"));}
+    catch(DavException invalid){
+      if(invalid.status()==414)throw new DavException(400,null);
+      throw invalid;
+    }
     String depth=r.getHeader("Depth"),overwrite=r.getHeader("Overwrite");
-    if(depth!=null&&!"infinity".equals(depth)&&!(depth.equals("0")&&!move))
-      throw new DavException(400,null);
-    if(overwrite!=null&&!"T".equals(overwrite)&&!"F".equals(overwrite))
+    if(overwrite!=null&&!"T".equalsIgnoreCase(overwrite)&&!"F".equalsIgnoreCase(overwrite))
       throw new DavException(400,null);
     if(prefix(source,dest)||prefix(dest,source))throw new DavException(403,null);
     return tx.execute(status->{
       var root=root(owner);
       var from=existing(root,source);
       var node=from.node();
+      if(node.folder()&&depth!=null&&(Collections.list(r.getHeaders("Depth")).size()>1
+          ||!"infinity".equalsIgnoreCase(depth)&&!(depth.equals("0")&&!move)))throw new DavException(400,null);
       var target=lookup(root,dest);
       // A slash can identify an existing collection being replaced by a file.
       if(!node.folder() && r.getHeader("Destination").endsWith("/") && target.node()==null)
         throw new DavException(409,null);
       var tokens=evaluate(root,source,r,node,true);
-      if(target.node()!=null&&"F".equals(overwrite))throw new DavException(412,null);
+      if(target.node()!=null&&"F".equalsIgnoreCase(overwrite))throw new DavException(412,null);
+      if(node.folder()&&!"0".equals(depth)){
+        var condition=HttpConditions.write(r);
+        if(!condition.equals(WriteCondition.none()))checkDescendantConditions(node,source,condition);
+      }
       requireTokens(target.parent(),tokens);
       if(move)requireTreeTokens(from,tokens);
       if(target.node()!=null)remove(target,tokens);
@@ -576,6 +615,22 @@ class FileTree {
       }
       return target.node()==null;
     });
+  }
+
+  // RFC 4918 §§9.8.3 and 9.9.2 extend HTTP validators to each source
+  // member. The DAV If header still has one OR over all lists (§10.4.3),
+  // with tags naming their own resources. Check locks separately below.
+  private void checkDescendantConditions(Node node,List<String> path,WriteCondition condition){
+    for(var child:childrenOf(node)){
+      var nested=new ArrayList<>(path);
+      nested.add(child.name());
+      try{
+        condition.check(child.etag(),true,child.modified());
+        if(child.folder())checkDescendantConditions(child,nested,condition);
+      }catch(DavException failure){
+        throw new MemberFailure(href(nested,child.folder()),failure);
+      }
+    }
   }
 
   // RFC 4918 §8.8 defines Last-Modified per URL. A file moved over a newer
@@ -603,8 +658,9 @@ class FileTree {
   }
 
   private void checkPath(List<String> path,boolean folder){
+    // These are generated destination names, not the Request-URI (§12.2).
     if(path.size()>128||URI.create(href(path,folder)).getRawPath().length()>8192)
-      throw new DavException(414,null);
+      throw new DavException(403,null);
     if(access.anchor()!=null)access.checkOwnerPath(path,folder);
   }
 
@@ -671,6 +727,7 @@ class FileTree {
   }
 
   LockResult lock(UUID owner,List<String> path,HttpServletRequest r,byte[] body)throws IOException{
+    if(body.length==0&&r.getHeader("If")==null)throw new DavException(400,null);
     int lifetime=lockLifetime(r);
     if(body.length>0&&Collections.list(r.getHeaders("Depth")).size()>1)throw new DavException(400,null);
     var ticket=body.length==0?null:tx.execute(status->{
@@ -723,7 +780,7 @@ class FileTree {
       boolean shared=is(choices.getFirst(),DAV,"shared");
       var holder=child(info,DAV,"owner");
       String depth=r.getHeader("Depth");
-      if(depth!=null&&!depth.equals("0")&&!depth.equals("infinity"))throw new DavException(400,null);
+      if(depth!=null&&!depth.equals("0")&&!depth.equalsIgnoreCase("infinity"))throw new DavException(400,null);
       boolean recursive=!"0".equals(depth);
       if(node==null)throw new DavException(409,null);
       if(locks(node).stream().anyMatch(existing->!existing.shared()||!shared))
@@ -1024,17 +1081,27 @@ class FileTree {
         ps.setInt(index,query.limit+1);ps.setFetchSize(4);
       },(org.springframework.jdbc.core.ResultSetExtractor<Void>)rs->{
         int count=0;
+        org.w3c.dom.Node arbiterHit=null;
         while(rs.next()){
-          if(count++==query.limit){
+          // A truncated result needs a 507 for the arbiter. RFC 4918 §14.24
+          // permits each response href only once. Substitute the next ordered
+          // match if the arbiter itself would also appear in the result page.
+          boolean partial=count++==query.limit;
+          if(partial&&arbiterHit!=null)result.removeChild(arbiterHit);
+          if(!partial||arbiterHit!=null){
+            var parts=new ArrayList<>(query.scope);
+            parts.addAll(Arrays.asList((String[])rs.getArray("parts").getArray()));
+            var item=row(rs,count);
+            render.emit(result,item,parts,query.selection,quota);
+            if(arbiter.id().equals(item.id()))arbiterHit=result.getLastChild();
+          }
+          if(partial){
             var truncated=add(result,d("response"));
             text(truncated,d("href"),url);
             text(truncated,d("status"),"HTTP/1.1 507 Insufficient Storage");
             add(add(truncated,d("error")),d("number-of-matches-within-limits"));
             break;
           }
-          var parts=new ArrayList<>(query.scope);
-          parts.addAll(Arrays.asList((String[])rs.getArray("parts").getArray()));
-          render.emit(result,row(rs,count),parts,query.selection,quota);
         }
         return null;
       });

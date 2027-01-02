@@ -1,9 +1,17 @@
 # BusyStack WebDAV Server
 
-Development branch for a standalone service. No official release or
-full protocol qualification is available yet.
+Development branch for a standalone service. Official publication requires
+owner approval.
 
-The [conformance matrix](docs/conformance.md) maps behavior to tests and records open qualification work.
+Authenticated personal and mounted file trees support WebDAV classes 1,
+2 and 3. OPTIONS describes the methods supported for each resource kind.
+Read and write grants still apply. The separate principal directory exposes
+only access-control discovery and reports. Send unencoded request bodies.
+An unsupported content coding returns 415 with Accept-Encoding identity.
+
+The [conformance matrix](docs/conformance.md) maps behavior to tests and
+documents storage recovery boundaries. The qualification record ties
+execution results to the exact source and packaged artifacts.
 
 ## Build
 

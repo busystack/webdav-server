@@ -150,6 +150,16 @@ def exercise(pool):
     check(201, primary, "MKCOL", directory)
     tag = check(201, primary, "PUT", item, b"first")[1]["ETag"]
     peer = start_worker()
+    # Basic must see the same file profile on the Digest-disabled replica.
+    for port in primary, peer:
+        for path in directory, item:
+            meta = check(200, port, "OPTIONS", path)[1]
+            classes = ["1", "2", "3", "access-control", "extended-mkcol"]
+            if path == directory:
+                classes.append("sync-collection")
+            assert sorted(token.strip() for token in meta["DAV"].split(",")) == sorted(classes)
+            assert meta["DASL"] == "<DAV:basicsearch>"
+            assert ("GET" in meta["Allow"]) == (path == item)
     assert check(200, peer, "GET", item)[0] == b"first"
     contenders = [pool.submit(call, port, "PUT", item, value, **{"If-Match": tag})
                   for port, value in [(primary, b"second"), (peer, b"third")]]

@@ -81,9 +81,10 @@ class FileAccess {
     var access=db.query(SHARES+" AND n.id=? AND n.owner_id=?",(rs,n)->rs.getBoolean(4),
         actor,actor,anchor,owner);
     if(access.isEmpty())throw new DavException(404,null);
-    if(epoch!=null&&!epoch.equals(locked.getFirst()))throw new DavException(412,null);
-    epoch=locked.getFirst();
     writable=access.getFirst();
+    admit();
+    if(epoch!=null&&!epoch.equals(locked.getFirst()))throw new DavException(409,null);
+    epoch=locked.getFirst();
     // A mount may be moved between the two transactions of a PUT.
     // Measure its owner-relative path again under the current owner lock.
     var parts=db.queryForList("""
@@ -95,7 +96,6 @@ class FileAccess {
     anchorDepth=parts.size();
     anchorLength=URI.create(deployment.davRoot()).getRawPath().length()+
         parts.stream().mapToInt(segment->DavUris.encode(segment).length()+1).sum();
-    admit();
   }
 
   // Reject unauthorized writes before parsing request conditions or bodies.
@@ -109,7 +109,7 @@ class FileAccess {
 
   void checkOwnerPath(List<String> path,boolean folder){
     int length=anchorLength+path.stream().mapToInt(segment->DavUris.encode(segment).length()+1).sum();
-    if(anchorDepth+path.size()>128||length-(folder?0:1)>8192)throw new DavException(414,null);
+    if(anchorDepth+path.size()>128||length-(folder?0:1)>8192)throw new DavException(403,null);
   }
 
   PrincipalDirectory directory(UUID owner) {

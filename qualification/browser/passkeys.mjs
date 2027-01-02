@@ -60,7 +60,7 @@ function dav(pair,digest=false,method='PROPFIND',path='/',content='') {
   stage=(digest?'Digest ':'Basic ')+method;
   const args=['--silent','--show-error','--config','-','--cacert','/fixture/ca.pem',
     '--max-time','30',digest?'--digest':'--basic','-X',method,
-    '--write-out','\n%{http_code}',base+'/dav'+path];
+    '--write-out',method==='OPTIONS'?'%header{dav}\n%{http_code}':'\n%{http_code}',base+'/dav'+path];
   if (method==='PROPFIND') args.push('-H','Depth: 0');
   if (content) args.push('--data-binary',content,'-H','Content-Type: '+(content.startsWith('<')?'application/xml':content.startsWith('BEGIN:VCARD')?'text/vcard':'application/octet-stream'));
   const result=spawnSync('curl',args,{input:'user = "'+pair.join(':')+'"\n',encoding:'utf8'});
@@ -265,6 +265,16 @@ async function resourceLifecycle(basic,digest) {
   const content='Sample content for the packaged service';
   assert.equal(dav(basic,false,'MKCOL','/test/').status,201);
   assert.equal(dav(basic,false,'PUT','/test/item',content).status,201);
+  for(const [pair,useDigest] of [[basic,false],[digest,true]]) {
+    for(const path of ['/test/','/test/item']) {
+      // Curl exposes the final response header after any Digest challenge.
+      const options=dav(pair,useDigest,'OPTIONS',path);
+      assert.equal(options.status,200);
+      const expected=['1','2','3','access-control','extended-mkcol'];
+      if(path.endsWith('/'))expected.push('sync-collection');
+      assert.deepEqual(options.body.split(',').map(v=>v.trim()).sort(),expected.sort());
+    }
+  }
   const read=dav(digest,true,'GET','/test/item');
   assert.equal(read.status,200);
   assert.ok(read.body===content);
