@@ -130,6 +130,49 @@ staging expires after one day. A filesystem backup requires stopping every
 writer and cleanup worker, then copying all objects together with the
 corresponding PostgreSQL backup and configuration before restarting.
 
+### Download scanning
+
+Every file response suggests the fixed attachment name `download.bin`.
+An uploaded path or media type cannot supply the suggested extension.
+Keep the default private deployment limited to trusted content sources.
+For untrusted content, including shares writable by untrusted parties,
+enable ClamAV on **every** serving replica before accepting that content.
+Use a maintained, signature-updated local clamd on a restricted Unix socket.
+The default deployment has no antivirus daemon.
+
+Add a Compose override such as the following, with the host socket directory
+and read/write access to its socket for the application UID 10001. Mount
+the directory so a clamd restart can replace the socket.
+
+```yaml
+services:
+  application:
+    environment:
+      BUSYSTACK_CLAMD_REQUIRED: "true"
+      BUSYSTACK_CLAMD_SOCKET: /run/clamav/clamd.sock
+      BUSYSTACK_CLAMD_MAXIMUM: "26214400"
+      BUSYSTACK_CLAMD_SECONDS: "120"
+    volumes:
+      - /run/clamav:/run/clamav:ro
+```
+
+Configure the [clamd INSTREAM service](https://docs.clamav.net/manual/Usage/ClamdProtocol.html)
+to accept the selected maximum. Set StreamMaxLength, MaxFileSize and MaxScanSize
+appropriately and enable AlertExceedsMax to reject incomplete scans.
+Keep this maximum within the engine's supported size. Larger objects can
+be stored but return 403 on GET with scanning enabled. Verify the effective
+service environment and the socket access after deployment.
+
+A configured socket always enables scanning. Requiring scanning without a
+socket prevents startup. The service submits the entire immutable object,
+even on range requests. Only an explicit clean result permits streaming.
+A detected object returns 403. Timeout, invalid responses, missing sockets
+and exhausted concurrency return 503. Each process admits four simultaneous
+scan exchanges. HEAD, conditional 304 responses and invalid ranges transfer
+no file bytes. Scanning runs on downloads, including previously stored content.
+It does not quarantine objects, delete stored data or certify arbitrary files
+as safe to execute.
+
 ### Lock lifetime
 
 LOCK grants one through 600 seconds. The server uses the first acceptable
@@ -140,6 +183,20 @@ existing token in the If header. A refresh preserves the original depth
 and lock root. A failed recursive lock does not lock a subset of the tree.
 
 ## Offline backup and isolated restoration
+
+Both storage modes require Bash, Python 3.11 or newer, Docker Compose and
+GNU coreutils. The scripts verify a UUID, length and SHA-256 inventory
+before publishing either archive. Restoration checks the digest files
+against their exact archive names. Keep the original names during transport.
+
+PostgreSQL restoration, credential retirement and inventory verification
+share a transaction. It checks the current version of every file, all
+retained and deleted versions, every published object and the logical
+quota totals. Only successful read-back of physical content permits COMMIT.
+A stop before COMMIT rolls back the database but may leave private objects
+in the isolated target. A lost COMMIT response has an uncertain outcome.
+Keep the target offline in both cases and retry on a fresh isolated target.
+Do not attach an old database to newly restored objects.
 
 Keep this bundle with its checksums. The tarball preserves script permissions. Stop every application process and job,
 including other hosts. Leave the private database running. In the deployment
@@ -299,6 +356,11 @@ Use DAV:sync-collection with Depth 0 and sync-level 1 on a folder. Submit an
 empty sync-token for the initial listing. On 507 within 207, repeat with the
 returned token until the page completes. A continuation expires after 24 hours.
 Keep separate tokens for each folder. A rejected token requires a fresh sync.
+V9 replaces revision-based tokens and expires all earlier cursors. Account
+disablement, restore and share revocation invalidate affected cursors.
+A mounted continuation whose historical entry left the authorized path
+also requires a fresh sync. V10 records the new URL modification time of
+moved and recovered descendants without changing immutable revision dates.
 
 ## Packaged browser qualification
 

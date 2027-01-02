@@ -35,19 +35,21 @@ temporary=$(mktemp "${archive}.partial.XXXXXXXX")
 trap 'rm -f -- "$temporary"' EXIT
 docker compose exec -T database pg_dump --username postgres --dbname busystack --format custom --no-owner --no-acl > "$temporary"
 test -s "$temporary"
-ln -- "$temporary" "$archive"
-rm -- "$temporary"
 archive_directory=$(dirname -- "$archive")
 archive_filename=$(basename -- "$archive")
-(cd "$archive_directory" && sha256sum -- "$archive_filename") > "$archive.sha256"
 objects=$(mktemp "${archive}.blobs.partial.XXXXXXXX")
 trap 'rm -f -- "$temporary" "$objects"' EXIT
 if [[ "$backend" == s3 ]]; then
   python3 scripts/s3-snapshot.py backup "$objects"
 else
-  docker compose run -T --rm --no-deps --entrypoint tar application -C /var/lib/busystack -cf - . > "$objects"
+  docker compose exec -T database psql -X -qAt -v ON_ERROR_STOP=1 -U postgres -d busystack \
+    -c "SELECT id FROM public.file_objects WHERE state='PUBLISHED' ORDER BY id" |
+    docker compose run -T --rm --no-deps --entrypoint tar application -C /var/lib/busystack -cf - -T - > "$objects"
 fi
-tar -tf "$objects" >/dev/null
-ln -- "$objects" "$archive.blobs"
+python3 scripts/s3-snapshot.py verify "$objects"
+# Publish the database archive only after the complete object set validates.
+ln -T -- "$objects" "$archive.blobs"
+ln -T -- "$temporary" "$archive"
 (cd "$archive_directory" && sha256sum -- "$archive_filename.blobs") > "$archive.blobs.sha256"
-printf 'Created database archive and checksum. Back up deployment configuration and secret files separately.\n'
+(cd "$archive_directory" && sha256sum -- "$archive_filename") > "$archive.sha256"
+printf 'Created database and content archives with checksums. Back up deployment configuration and secret files separately.\n'
