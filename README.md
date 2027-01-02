@@ -114,6 +114,13 @@ To initialize an empty installation run the following offline command from the b
 
 Use the single-use code at /setup within 15 minutes. Register a passkey, complete verification, and issue a named application password from the account page. Use the displayed username and application password over HTTPS.
 
+To decommission, stop all writers and take a verified offline backup including
+retained content, configuration and secrets. With the original Compose files
+and project name, run `docker compose down` without the volume removal flag.
+This retains the named volumes. Retain the private bucket separately. Revoke
+service access and retire the volumes, bucket and private credentials only
+under the operator's approved retention and recovery procedures.
+
 ## Storage and file access
 
 The service root is `/dav/` below the configured HTTPS base. Each account
@@ -130,6 +137,44 @@ The implementation requires multipart upload, range reads, object deletion
 and immediate read-after-write consistency. It re-reads each object to
 verify SHA-256 before committing publication. Configure incomplete multipart
 expiration at the provider. The pinned Garage fixture exercises these operations.
+
+For Compose, configure the application service explicitly. Exporting storage
+settings only in the operator shell leaves the base service on its filesystem
+default. Save the following override as `s3.yaml` beside the verified bundle.
+
+```yaml
+services:
+  application:
+    environment:
+      BUSYSTACK_STORAGE: s3
+      BUSYSTACK_S3_ENDPOINT: ${BUSYSTACK_S3_SERVICE_ENDPOINT:?Private HTTPS endpoint}
+      BUSYSTACK_S3_REGION: ${BUSYSTACK_S3_REGION:?Storage region}
+      BUSYSTACK_S3_BUCKET: ${BUSYSTACK_S3_BUCKET:?Dedicated private bucket}
+      AWS_SHARED_CREDENTIALS_FILE: /s3/credentials
+      AWS_PROFILE: default
+      AWS_EC2_METADATA_DISABLED: "true"
+    volumes:
+      - ${BUSYSTACK_S3_SERVICE_PROFILE:?Absolute service credential file}:/s3/credentials:ro
+```
+
+Set BUSYSTACK_S3_SERVICE_PROFILE to a private
+[AWS shared credentials file](https://docs.aws.amazon.com/sdkref/latest/guide/file-location.html)
+containing only the service's default profile. Grant UID 10001 read access.
+Keep it outside the bundle and maintain a separate operator profile for
+backup. See the [Java SDK credential chain](https://docs.aws.amazon.com/sdk-for-java/latest/developer-guide/credentials-chain.html)
+and restrict this service identity to the documented operations on its
+dedicated bucket. Configure BUSYSTACK_S3_SERVICE_ENDPOINT to an HTTPS origin
+whose name and certificate the application verifies. That origin must be
+reachable on the private network. For hardened deployments, use a storage
+endpoint on the internal network or an explicitly restricted private route.
+Keep the database private.
+
+Append `:s3.yaml` to COMPOSE_FILE after the selected deployment files. For
+example, use `export COMPOSE_FILE=compose.yaml:hardened.yaml:s3.yaml` with
+the hardened settings. Inspect `docker compose config` privately before
+startup. Use those same files for subsequent operations and set the host
+endpoint separately as described under offline backup. Select the storage
+backend before initial use. Changing the setting does not transfer objects.
 
 BUSYSTACK_QUOTA_BYTES sets the initial per-account quota (64 GiB by default).
 Used bytes include retained versions and trash. Pending writes reserve space.
@@ -411,12 +456,14 @@ Migration V12 adds `public.file_retired_keys`. The collector removes an
 unreferenced object, then atomically replaces the matching cleanup record
 with its UUID and a recheck time 48 hours in the future. This holds no
 content, account identifier or quota charge. A second worker cannot register
-a new upload under that key during the wait. When due, the collector locks
-only that retirement record, looks again for registrations and segment
+a new upload under that key during the wait. When due, the collector claims
+only that retirement record, commits, checks for registrations and segment
 references, then removes the exact key and any matching multipart IDs only
-if it remains unreferenced. A successful check retires the record. A failed
-check remains queued with a fifteen-minute retry delay. Restarting a server
-preserves this queue. A database restore into new verified storage clears
+if it remains unreferenced. A successful check removes only its own claim
+generation. A failed check remains queued with a fifteen-minute retry
+deadline set at admission. A collector takes the V12 row lock only while
+claiming work. No transaction spans the provider call. Restarting a server
+preserves the queue. A database restore into new verified storage clears
 the old destination's queue before commit.
 
 Size the queue for two days of retired keys plus any backlog. Check the

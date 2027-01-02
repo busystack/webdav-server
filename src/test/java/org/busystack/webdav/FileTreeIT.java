@@ -1369,7 +1369,13 @@ class FileTreeIT {
     jdbc.execute("""
         CREATE FUNCTION public.fail_delete_receipt() RETURNS trigger LANGUAGE plpgsql AS $$
         BEGIN
-          RAISE EXCEPTION 'lost delete acknowledgement';
+          -- Only a separately committed claim can exercise the retry check.
+          -- A missing claim or a single transaction would wrongly remove
+          -- the receipt, failing the assertion after cleanup.
+          IF OLD.recheck_at>now() AND OLD.xmin<>pg_current_xact_id()::xid THEN
+            RAISE EXCEPTION 'lost delete acknowledgement';
+          END IF;
+          RETURN OLD;
         END $$
         """);
     try{

@@ -185,11 +185,18 @@ invariant alone supplies no crash-test evidence.
 | Lease expiration and physical GC | An unexpired reader or writer blocks removal | Crashed streams cease renewal. A stale marker may be retried even if removal already succeeded. | readLeaseProtectsPurgedContentAndCleanupReplaysAfterPhysicalRemoval, qualification/storage/checkpoints.py |
 | Collector acknowledgment | A timeout retains the durable retry marker | Deletion compares the PostgreSQL row version so a requeued late writer cannot lose its retry. | lateCompletionAfterLossOfWriterLeaseRequeuesTheExactKey |
 | Retirement receipt and key fence | Failed initial deletion or database rollback retains the original cleanup marker | V12 atomically reserves the exact removed UUID for a second pass in 48 hours. A premature registration fails. A late producer can still requeue immediate cleanup. | delayedProviderWriteAfterSuccessfulDeleteGetsOneDurableRecheck, lateCompletionAfterLossOfWriterLeaseRequeuesTheExactKey |
-| Delayed exact-key sweep | Shared workers skip a locked receipt. Existing object registrations and segments take priority. | A second successful exact-key removal clears the receipt. A failure or lost acknowledgement leaves it retryable. A fresh restored destination clears stale receipts transactionally. | delayedProviderWriteAfterSuccessfulDeleteGetsOneDurableRecheck, staleRechecksCannotRemoveHistoryPublishedBytesOrInProgressSegments, cleanupRecoversAnUnrecordedMultipartIdWithoutTouchingAnotherUpload, scripts/verify-package.sh |
+| Delayed exact-key sweep | Workers claim one due UUID with a committed retry deadline before storage I/O. Existing registrations and segments take priority. | A second successful exact-key removal clears the receipt. A failure or lost acknowledgement leaves it retryable. A fresh restored destination clears stale receipts transactionally. | delayedProviderWriteAfterSuccessfulDeleteGetsOneDurableRecheck, staleRechecksCannotRemoveHistoryPublishedBytesOrInProgressSegments, cleanupRecoversAnUnrecordedMultipartIdWithoutTouchingAnotherUpload, scripts/verify-package.sh |
 | Quiesced dump and tar creation | Applications on all hosts must be stopped. A partial file is insufficient for restore. | Only the validated ordered PUBLISHED inventory is exported, excluding unfinished uploads. | scripts/verify-package.sh |
 | DB restore, manifest validation, credential invalidation | A producer failure or mismatch closes the transaction without COMMIT | Pending changes remain private while both archives, lengths, hashes, references and logical quota are checked. | scripts/verify-package.sh |
 | Isolated filesystem extraction or S3 upload and verification | No recovery transaction has committed. Reject a destination with completed keys or outstanding multipart uploads. | Any incomplete or uncertain target stays offline. Retry with fresh volumes or a fresh bucket. | scripts/verify-package.sh, scripts/verify-storage.sh --verify-package |
 | Restore COMMIT | Connection loss rolls back before commit | Credentials, sessions, locks, tokens and reservations are retired together. Only offline verification and recovery can re-enable users. | scripts/verify-package.sh, scripts/verify-browser.sh |
+
+V12's migration comment describes the original locking scheme. The
+current service takes the row lock only in a short, committed claim. The
+unique-key fence remains in force while the provider handles the delete.
+The claim's PostgreSQL row version guards acknowledgement so that an old
+worker cannot clear a newer claim. The second-pass test forces a receipt
+failure only after observing a claim from a different transaction.
 
 The checkpoint fixture applies SIGKILL and EIO to the individual filesystem
 force, hard-link and unlink calls. The next call is the observation point

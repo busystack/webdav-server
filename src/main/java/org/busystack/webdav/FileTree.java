@@ -396,35 +396,32 @@ class FileTree {
         SELECT id FROM public.file_retired_keys WHERE recheck_at<=now() ORDER BY recheck_at LIMIT 100
         """,UUID.class)){
       try {
-        tx.executeWithoutResult(status->recheckRetiredKey(key));
-      } catch(RuntimeException unavailable) {
-        // A lost COMMIT response is safe. Back off only an outstanding, due
-        // marker. An independently renewed marker must keep its full window.
-        db.update("""
-            UPDATE public.file_retired_keys SET recheck_at=now()+interval '15 minutes'
-            WHERE id=? AND recheck_at<=now()
-            """,key);
+        recheckRetiredKey(key);
+      } catch(IOException|RuntimeException unavailable) {
+        // A lost COMMIT response is safe. The claim itself sets the retry
+        // deadline. Failure does not shorten an independently renewed window.
         org.slf4j.LoggerFactory.getLogger(FileTree.class).warn("Retired object cleanup will retry");
       }
     }
   }
 
-  private void recheckRetiredKey(UUID key){
-    // Serialize one retired UUID only. No account, tree or quota lock is held
-    // across storage I/O. A second process skips an in-flight recheck.
-    if(db.queryForList("""
-        SELECT id FROM public.file_retired_keys WHERE id=? AND recheck_at<=now() FOR UPDATE SKIP LOCKED
-        """,UUID.class,key).isEmpty())return;
-    // A registration protects every version, trash item, active upload and
-    // download. Check in a fresh snapshot after obtaining the retirement lock.
+  private void recheckRetiredKey(UUID key)throws IOException{
+    // Claim a single due receipt in autocommit mode. A stopped worker cannot
+    // strand a claim. Neither a transaction nor a row lock spans provider I/O.
+    var claim=db.queryForList("""
+        UPDATE public.file_retired_keys SET recheck_at=clock_timestamp()+interval '15 minutes'
+        WHERE id=(SELECT id FROM public.file_retired_keys WHERE id=? AND recheck_at<=now()
+                  FOR UPDATE SKIP LOCKED)
+        RETURNING xmin::text
+        """,String.class,key);
+    if(claim.isEmpty())return;
+    // The persistent receipt fences key reuse. In a fresh snapshot, a current
+    // registration protects every version, trash item, upload and download.
     if(!db.queryForObject("""
         SELECT EXISTS(SELECT FROM public.file_objects WHERE id=?)
             OR EXISTS(SELECT FROM public.file_segments WHERE object_id=?)
-        """,Boolean.class,key,key)){
-      try{blobs.remove(key);}
-      catch(IOException unavailable){throw new UncheckedIOException(unavailable);}
-    }
-    db.update("DELETE FROM public.file_retired_keys WHERE id=?",key);
+        """,Boolean.class,key,key))blobs.remove(key);
+    db.update("DELETE FROM public.file_retired_keys WHERE id=? AND xmin::text=?",key,claim.getFirst());
   }
 
   // A stream pins its immutable key across processes. Reuse the download lease
