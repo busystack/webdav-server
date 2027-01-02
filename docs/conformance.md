@@ -61,7 +61,7 @@ mount or personal resource tree for both the arbiter and scope.
 | §§5.1–5.4 | BasicSearch accepts select prop or allprop and a single scope. Empty and relative hrefs use the arbiter. Depth 0, 1 and infinity are bounded by the resource tree. Multiple scopes give search-multiple-scope-supported. Version-controlled-resource expansion is unavailable. | schemaScopedOrderingAndTruncationDoNotLeakOtherAccounts, searchAgreesWithPropfindOnDefinedPropertiesAndOrdersBoundComparisons, sharedFolderBoundsSearchWritesLockOwnershipAndPagedTokens |
 | §§5.5, 5.7–5.10, Appendix A | A comparison with an undefined field is UNKNOWN. SQL AND, OR and NOT preserve that result. Only TRUE selects a row. BasicSearch binds literals, preserves whitespace and compares byte counts as integers. It parses creationdate and getlastmodified as offset date-times. | searchUsesThreeValuedPredicatesAndPreservesLiteralWhitespace, searchAgreesWithPropfindOnDefinedPropertiesAndOrdersBoundComparisons |
 | §§5.6, 5.13–5.15 | FileTree uses the supplied key order with ascending by default and nulls first in ascending order. is-collection, is-defined and the optional like operator are supported. The latter applies to strings with escaped pattern characters. Empty and missing dead values differ. | searchAgreesWithPropfindOnDefinedPropertiesAndOrdersBoundComparisons, schemaScopedOrderingAndTruncationDoNotLeakOtherAccounts |
-| §§5.11–5.12, 5.16, 5.18–5.19 | Typed literals, language tests, contains and caseless matching are optional and unavailable. Unsupported operators produce 422. The schema lists like as its optional operator. Only five fields are searchable and sortable. | searchUsesThreeValuedPredicatesAndPreservesLiteralWhitespace, schemaScopedOrderingAndTruncationDoNotLeakOtherAccounts |
+| §§5.11–5.12, 5.16, 5.18–5.19 | Typed literals, language tests, contains and caseless matching are optional and unavailable. Unsupported operators produce 422. The schema lists like as its optional operator. Only six fields are searchable and sortable. | searchUsesThreeValuedPredicatesAndPreservesLiteralWhitespace, schemaScopedOrderingAndTruncationDoNotLeakOtherAccounts |
 | §7 | FileAccess restricts the mount before scope evaluation. Names and result counts do not include another account or private siblings. | sharedFolderBoundsSearchWritesLockOwnershipAndPagedTokens |
 
 ## Recovery of an installed service
@@ -126,3 +126,22 @@ is needed for every transfer and cleanup boundary, expiry, all SEARCH
 grammar and ACL rules, Class 3, and the complete
 normative and errata review. Keep a single Digest instance. Automatic
 failover, DeltaV and binding methods are outside the advertised service.
+
+## Publication and protocol regression coverage
+
+[The requirements table](requirements.tsv) maps focused assertions to the code that
+enforces each rule. An implemented row identifies an executable check. Consult
+the workflow for the exact revision, staged common digest and outcome. Partial
+rows still need broader qualification. The table does not certify conformance.
+
+During streaming the service releases the database transaction. Publication
+locks both accounts in UUID order and checks the writer's external policy and
+credential as well as the owner's eligibility. The direct browser fixture uses
+a disposable Keycloak user and observes the reservation before aging the
+writer's upstream proof. It blocks the first segment read during personal tus
+assembly and verifies that a later retry works after restoring the proof.
+
+The server rolls back a recursive transfer on the first failed member. This
+preserves the original namespace and prevents a partially replaced destination.
+The 207 identifies the failed URL and its status. Recursive LOCK also reports
+the dependent collection with 424, as required by its different semantics.

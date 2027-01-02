@@ -418,3 +418,14 @@ upstream authentication after that interval. During an outage independent
 local accounts remain available. Use local account disabling for immediate
 local revocation. Restore or recover the exact issuer and subject before
 using the external account recovery procedure.
+
+## Resuming downloads and releasing locks
+
+Use a strong ETag from the same file revision for If-Range. Several revisions
+can share one Last-Modified second. A date, a weak tag or a stale revision
+therefore causes a full response. Replace the local partial copy on HTTP 200.
+
+A recipient who retains read access can release a lock they created with
+its Lock-Token after a write grant is removed. The protected owner grant
+also permits unlocking by token. A write grant alone never permits releasing
+another user's lock.
