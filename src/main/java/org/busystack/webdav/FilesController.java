@@ -38,14 +38,14 @@ class FilesController {
       var depths=Collections.list(request.getHeaders("Depth"));
       if(request.getMethod().equals("OPTIONS")){
         response.setHeader("Allow","OPTIONS, PROPFIND, REPORT");
+        response.setHeader("DAV","access-control");
         return;
       }
       byte[] body=request.getInputStream().readNBytes(MAX_REQUEST+1);
       if(request.getMethod().equals("PROPFIND")){
         if(depths.size()!=1||!Set.of("0","1").contains(depths.getFirst()))
           throw new DavException(403,d("propfind-finite-depth"));
-        var selection=body.length==0?null:parse(body);
-        if(selection!=null&&!is(selection,DAV,"propfind"))throw new DavException(400,null);
+        var selection=propfind(body);
         var root=add(document(),d("multistatus"));
         directory.describe(root,id,selection,ExpandProperty.depth(depths));
         xml(response,207,bytes(root.getOwnerDocument()));
@@ -66,6 +66,17 @@ class FilesController {
         xml(response,failure.status(),bytes(error.getOwnerDocument()));
       }
     }
+  }
+
+  private static Element propfind(byte[] body){
+    if(body.length==0)return null;
+    var request=parse(body);
+    var commands=children(request,DAV,"allprop","propname","prop","include");
+    if(!is(request,DAV,"propfind")||commands.isEmpty()||commands.size()>2
+        ||is(commands.getFirst(),DAV,"include")
+        ||commands.size()==2&&(!is(commands.getFirst(),DAV,"allprop")||!is(commands.getLast(),DAV,"include")))
+      throw new DavException(400,null);
+    return request;
   }
 
   private void resolveReference(Element parent,UUID actor,PrincipalDirectory directory,String href,Element props) {
@@ -123,7 +134,7 @@ class FilesController {
         case "OPTIONS" -> {
           var supported=tree.methods(owner,path);
           response.setHeader("Allow",String.join(", ",supported));
-          response.setHeader("DAV","1, 2, extended-mkcol, sync-collection");
+          response.setHeader("DAV","1, 2, access-control, extended-mkcol, sync-collection");
           if(supported.contains("SEARCH"))response.setHeader("DASL","<DAV:basicsearch>");
         }
         case "SEARCH" -> {
@@ -238,8 +249,8 @@ class FilesController {
         }
         case "PROPFIND" -> {
           byte[] body=request.getInputStream().readNBytes(MAX_REQUEST+1);
-          Element selection=body.length==0?null:parse(body);
-          if(selection!=null&&!is(selection,DAV,"propfind"))throw new DavException(400,null);
+          Element selection=propfind(body);
+          if(Collections.list(request.getHeaders("Depth")).size()>1)throw new DavException(400,null);
           String depth=request.getHeader("Depth");
           if(!"0".equals(depth)&&!"1".equals(depth))throw new DavException(403,d("propfind-finite-depth"));
           byte[] data=tree.inspect(owner,path,request,node->{
@@ -252,6 +263,16 @@ class FilesController {
         }
         default -> throw new DavException(405,null);
       }
+    }catch(FileTree.MemberFailure blocked){
+      var multi=add(document(),d("multistatus"));
+      var member=add(multi,d("response"));
+      text(member,d("href"),blocked.href);
+      var failure=blocked.failure;
+      var reason=org.springframework.http.HttpStatus.valueOf(failure.status()).getReasonPhrase();
+      text(member,d("status"),"HTTP/1.1 "+failure.status()+" "+reason);
+      if(failure.condition()!=null)
+        DavErrors.append(member,failure.condition(),failure.failingHref(),failure.requiredPrivilege());
+      xml(response,207,bytes(multi.getOwnerDocument()));
     }catch(DavException failure){
       if ("LOCK".equals(request.getMethod()) && failure.status()==423 && failure.failingHref()!=null
           && d("no-conflicting-lock").equals(failure.condition())) {
@@ -259,7 +280,7 @@ class FilesController {
         var conflict=add(multi,d("response"));
         text(conflict,d("href"),failure.failingHref());
         text(conflict,d("status"),"HTTP/1.1 423 Locked");
-        add(add(conflict,d("error")),failure.condition());
+        DavErrors.append(conflict,failure.condition(),failure.failingHref(),null);
         var target=tree.href(tree.path(request.getRequestURI()),true);
         if (!target.equals(failure.failingHref())) {
           var parent=add(multi,d("response"));
@@ -284,6 +305,19 @@ class FilesController {
     response.getOutputStream().write(data);
   }
 
+  // Clamp decimal fields beyond the largest representable file, including
+  // suffix lengths and final offsets which still describe satisfiable ranges.
+  private static long position(String digits){
+    if(digits.isEmpty())throw new NumberFormatException();
+    long result=0;
+    for(int i=0;i<digits.length();i++){
+      int digit=digits.charAt(i)-'0';
+      if(result>(Long.MAX_VALUE-digit)/10)return Long.MAX_VALUE;
+      result=result*10+digit;
+    }
+    return result;
+  }
+
   private void stream(HttpServletRequest request,HttpServletResponse response,FileTree.Node node)throws IOException{
     Instant modified=ModificationDates.effective(node.modified(),Instant.now());
     response.setHeader("ETag",node.etag());
@@ -295,14 +329,17 @@ class FilesController {
     boolean head=request.getMethod().equals("HEAD");
     var range=request.getHeader("Range");
     var gate=request.getHeader("If-Range");
-    if(!head&&range!=null&&range.startsWith("bytes=")&&!range.contains(",")
-        &&(gate==null||gate.equals(node.etag())||modified.equals(HttpDateValues.parse(request,"If-Range")))){
+    // RFC 9110 §§8.8.2.2, 13.1.5. The store can publish several versions
+    // in a second. Only the current strong ETag can authorize a resume.
+    if(!head&&range!=null&&range.regionMatches(true,0,"bytes=",0,6)&&!range.contains(",")
+        && Collections.list(request.getHeaders("Range")).size()==1
+        && (gate==null||gate.equals(node.etag())&&Collections.list(request.getHeaders("If-Range")).size()==1)){
       try{
         String spec=range.substring(6);
         if(!spec.matches("[0-9]*-[0-9]*"))throw new NumberFormatException();
         var pair=spec.split("-",-1);
-        start=pair[0].isEmpty()?Math.max(0,count-Long.parseLong(pair[1])):Long.parseLong(pair[0]);
-        long end=pair[0].isEmpty()||pair[1].isEmpty()?count-1:Math.min(count-1,Long.parseLong(pair[1]));
+        start=pair[0].isEmpty()?Math.max(0,count-position(pair[1])):position(pair[0]);
+        long end=pair[0].isEmpty()||pair[1].isEmpty()?count-1:Math.min(count-1,position(pair[1]));
         if(start<0||start>end||start>=count)throw new NumberFormatException();
         response.setStatus(206);
         response.setHeader("Content-Range","bytes "+start+"-"+end+"/"+count);

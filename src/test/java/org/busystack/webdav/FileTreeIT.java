@@ -38,6 +38,190 @@ import org.w3c.dom.Element;
     classMode = org.springframework.test.annotation.DirtiesContext.ClassMode.AFTER_CLASS)
 @Testcontainers
 class FileTreeIT {
+  @Test
+  void aclGrantsIgnoreExtensionCommandsWithoutExecutingNestedInstructions()throws Exception{
+    var extension="<x:extension xmlns:x='urn:fixture'><set><prop><getetag/></prop></set>"
+        +"<ace><deny/></ace><propname/></x:extension>";
+    var create="<mkcol xmlns='DAV:'>"+extension+"<set>"+extension
+        +"<prop><resourcetype><collection/></resourcetype></prop></set></mkcol>";
+    String path="/extensions/";
+    assertThat(sendAs("MKCOL",path,create,aliceAuth,"Content-Type","application/xml").statusCode()).isEqualTo(201);
+    var acl="<acl xmlns='DAV:'>"+extension+"<ace>"+extension+"<principal><href>/team/api/v1/principals/"
+        +bob+"/</href></principal><grant><privilege><read/></privilege></grant></ace></acl>";
+    assertThat(sendAs("ACL",path,acl,aliceAuth).statusCode()).isEqualTo(200);
+    var patch="<propertyupdate xmlns='DAV:'>"+extension+"<set>"+extension
+        +"<prop><x:opaque xmlns:x='urn:fixture'>before"+extension+"after</x:opaque></prop></set></propertyupdate>";
+    assertThat(sendAs("PROPPATCH",path,patch,aliceAuth).body()).contains("200 OK");
+    var read="<propfind xmlns='DAV:'>"+extension+"<prop><x:opaque xmlns:x='urn:fixture'/></prop></propfind>";
+    assertThat(sendAs("PROPFIND",path,read,aliceAuth,"Depth","0").body())
+        .containsSubsequence("before","extension","getetag","after");
+    assertThat(sendAs("PROPFIND",path,read.replace("</propfind>","<propname/></propfind>"),
+        aliceAuth,"Depth","0").statusCode()).isEqualTo(400);
+    assertThat(sendAs("PUT",path+"f","wrong",aliceAuth,"If","(Not <DAV:no-lock>)",
+        "If","(Not <DAV:no-lock>)").statusCode()).isEqualTo(400);
+    var alternative="</team/dav/missing/child> (<DAV:no-lock>) </team/dav/extensions/f> (Not <DAV:no-lock>)";
+    assertThat(sendAs("PUT",path+"f","yes",aliceAuth,"If",alternative).statusCode()).isEqualTo(201);
+  }
+
+  private static final String LOCK_INFO="<lockinfo xmlns='DAV:'><lockscope><exclusive/></lockscope>"
+      +"<locktype><write/></locktype></lockinfo>";
+
+  @Test
+  void downgradeStillAllowsHolderUnlockWithValidConditionsOnly()throws Exception{
+    assertThat(sendAs("MKCOL","/team/","",aliceAuth).statusCode()).isEqualTo(201);
+    assertThat(sendAs("PUT","/team/a","a",aliceAuth).statusCode()).isEqualTo(201);
+    String mount=grantFolder("team",true);
+    var held=shared("LOCK",mount+"a",LOCK_INFO);
+    String token=held.headers().firstValue("Lock-Token").orElseThrow();
+    grantFolder("team",false);
+    assertThat(shared("PUT",mount+"a","new").statusCode()).isEqualTo(403);
+    assertThat(shared("LOCK",mount+"a","","If","("+token+")").statusCode()).isEqualTo(403);
+    assertThat(shared("UNLOCK",mount+"a","","Lock-Token","<urn:invalid>").statusCode()).isEqualTo(409);
+    assertThat(shared("UNLOCK",mount+"a","","Lock-Token",token,"If","(<DAV:no-lock>)").statusCode()).isEqualTo(412);
+    assertThat(shared("UNLOCK",mount+"a","","Lock-Token",token,"Lock-Token",token).statusCode()).isEqualTo(400);
+    assertThat(shared("UNLOCK",mount+"a","","Lock-Token",token).statusCode()).isEqualTo(204);
+    var owner=sendAs("LOCK","/team/",LOCK_INFO,aliceAuth).headers().firstValue("Lock-Token").orElseThrow();
+    var denied=shared("UNLOCK",mount+"a","","Lock-Token",owner);
+    assertThat(denied.statusCode()).isEqualTo(403);
+    assertThat(denied.body()).contains("need-privileges","unlock");
+    assertThat(sendAs("UNLOCK","/team/a","",aliceAuth,"Lock-Token",owner).statusCode()).isEqualTo(204);
+    grantFolder("team",true);
+    var second=shared("LOCK",mount+"a",LOCK_INFO).headers().firstValue("Lock-Token").orElseThrow();
+    assertThat(sendAs("UNLOCK","/team/a","",aliceAuth,"Lock-Token",second).statusCode()).isEqualTo(204);
+    var expired=shared("LOCK",mount+"a",LOCK_INFO).headers().firstValue("Lock-Token").orElseThrow();
+    jdbc.update("UPDATE public.file_locks SET expires_at=now()-interval '1 second' WHERE holder=?",bob);
+    assertThat(shared("UNLOCK",mount+"a","","Lock-Token",expired).statusCode()).isEqualTo(409);
+    assertThat(shared("GET",mount+"a","").body()).isEqualTo("a");
+  }
+
+  @Test
+  void aclGrantsAndEffectivePrivilegesAreConcreteOnOwnedAndMountedResources()throws Exception{
+    assertThat(sendAs("MKCOL","/acl/","",aliceAuth).statusCode()).isEqualTo(201);
+    assertThat(sendAs("PUT","/acl/file","text",aliceAuth).statusCode()).isEqualTo(201);
+    String mount=grantFolder("acl",true);
+    var request="<propfind xmlns='DAV:'><prop><owner/><group/><supported-privilege-set/>"
+        +"<current-user-privilege-set/><acl/><acl-restrictions/><inherited-acl-set/>"
+        +"<principal-collection-set/><current-user-principal/><supported-report-set/></prop></propfind>";
+    for(String name:List.of("","file"))for(boolean recipient:List.of(false,true)){
+      var options=recipient?shared("OPTIONS",mount+name,""):sendAs("OPTIONS","/acl/"+name,"",aliceAuth);
+      assertThat(options.headers().firstValue("DAV").orElseThrow()).contains("access-control");
+      var response=recipient?shared("PROPFIND",mount+name,request,"Depth","0")
+          :sendAs("PROPFIND","/acl/"+name,request,aliceAuth,"Depth","0");
+      assertThat(response.statusCode()).isEqualTo(207);
+      assertThat(response.body()).doesNotContain("404 Not Found").contains("acl-principal-prop-set",
+          "principal-property-search","expand-property","principal-search-property-set");
+      var root=org.busystack.dav.protocol.DavXml.parse(response.body().getBytes(StandardCharsets.UTF_8));
+      var group=root.getElementsByTagNameNS("DAV:","group");
+      assertThat(group.getLength()).isOne();
+      assertThat(group.item(0).hasChildNodes()).isFalse();
+      var concrete=new java.util.HashSet<String>();
+      var declared=root.getElementsByTagNameNS("DAV:","supported-privilege");
+      for(int i=0;i<declared.getLength();i++){
+        var privilege=(Element)declared.item(i);
+        if(org.busystack.dav.protocol.DavXml.child(privilege,"DAV:","abstract")==null)
+          concrete.add(privilege.getFirstChild().getFirstChild().getLocalName());
+      }
+      for(String field:List.of("acl","current-user-privilege-set")){
+        var item=(Element)root.getElementsByTagNameNS("DAV:",field).item(0);
+        var list=item.getElementsByTagNameNS("DAV:","privilege");
+        var keys=new java.util.HashSet<String>();
+        for(int i=0;i<list.getLength();i++)keys.add(list.item(i).getFirstChild().getLocalName());
+        assertThat(concrete).containsAll(keys);
+        assertThat(keys).contains("read","write");
+        if(field.equals("acl"))assertThat(keys).contains("all");
+        else if(recipient)assertThat(keys).doesNotContain("all","unlock","write-acl");
+        else assertThat(keys).contains("all","unlock");
+      }
+    }
+    var invalid="<acl xmlns='DAV:'><ace><principal><href>/team/api/v1/principals/"+bob
+        +"/</href></principal><grant><privilege><bind/></privilege></grant></ace></acl>";
+    assertThat(sendAs("ACL","/acl/",invalid,aliceAuth).body()).contains("no-abstract");
+    assertThat(shared("PUT",mount+"file","updated").statusCode()).isEqualTo(204);
+  }
+
+  private void blocked(HttpResponse<String> response,String href,String status,String condition){
+    assertThat(response.statusCode()).isEqualTo(207);
+    assertThat(response.body()).doesNotContain("424 Failed Dependency","201 Created","204 No Content");
+    var root=org.busystack.dav.protocol.DavXml.parse(response.body().getBytes(StandardCharsets.UTF_8));
+    var row=org.busystack.dav.protocol.DavXml.required(root,"DAV:","response");
+    assertThat(org.busystack.dav.protocol.DavXml.required(row,"DAV:","href").getTextContent()).isEqualTo(href);
+    assertThat(org.busystack.dav.protocol.DavXml.required(row,"DAV:","status").getTextContent())
+        .startsWith("HTTP/1.1 "+status+" ");
+    if(condition!=null)assertThat(row.getElementsByTagNameNS("DAV:",condition).getLength()).isOne();
+  }
+
+  @Test
+  void recursiveFailureNamesDeepestMemberAndRollsBackTheEntireTransfer()throws Exception{
+    String base="https://calendar.example/team/dav/";
+    for(String name:List.of("from","to")){
+      assertThat(sendAs("MKCOL","/"+name+"/","",aliceAuth).statusCode()).isEqualTo(201);
+      assertThat(sendAs("PUT","/"+name+"/file","data"+name,aliceAuth).statusCode()).isEqualTo(201);
+    }
+    for(String path:List.of("/to/file","/from/file")){
+      String token=sendAs("LOCK",path,LOCK_INFO,aliceAuth).headers().firstValue("Lock-Token").orElseThrow();
+      if(path.startsWith("/to"))blocked(sendAs("COPY","/from/","",aliceAuth,"Destination",base+"to/"),
+          base+"to/file","423","lock-token-submitted");
+      else blocked(sendAs("DELETE","/from/","",aliceAuth),base+"from/file","423","lock-token-submitted");
+      blocked(sendAs("MOVE","/from/","",aliceAuth,"Destination",base+"to/"),base+path.substring(1),
+          "423","lock-token-submitted");
+      assertThat(sendAs("UNLOCK",path,"",aliceAuth,"Lock-Token",token).statusCode()).isEqualTo(204);
+    }
+    UUID parent=jdbc.queryForObject("SELECT id FROM public.file_nodes WHERE owner_id=? AND parent_id IS NULL",
+        UUID.class,alice);
+    for(int i=0;i<127;i++)parent=jdbc.queryForObject("""
+        INSERT INTO public.file_nodes(owner_id,parent_id,folder,name) VALUES (?,?,true,'d') RETURNING id
+        """,UUID.class,alice,parent);
+    String deep=base+"d/".repeat(127)+"dir/";
+    for(String method:List.of("COPY","MOVE")){
+      blocked(sendAs(method,"/from/","",aliceAuth,"Destination",deep),deep+"file","414",null);
+      assertThat(jdbc.queryForObject("SELECT count(*) FROM public.file_nodes WHERE parent_id=?",Integer.class,parent))
+          .isZero();
+    }
+    jdbc.update("UPDATE public.file_quota SET quota=used WHERE owner_id=?",alice);
+    blocked(sendAs("COPY","/from/","",aliceAuth,"Destination",base+"to/"),base+"to/file","507","quota-not-exceeded");
+    assertThat(sendAs("GET","/to/file","",aliceAuth).body()).isEqualTo("datato");
+    assertThat(sendAs("GET","/from/file","",aliceAuth).body()).isEqualTo("datafrom");
+    assertThat(jdbc.queryForObject("SELECT count(*) FROM public.file_changes WHERE parent_id IN "
+        +"(SELECT id FROM public.file_nodes WHERE owner_id=?)",Integer.class,alice)).isEqualTo(4);
+    assertThat(jdbc.queryForObject("SELECT used=14 AND reserved=0 FROM public.file_quota WHERE owner_id=?",
+        Boolean.class,alice)).isTrue();
+  }
+
+  @Test
+  void dateCannotResumeAReplacementOrRestorationInTheSameSecond()throws Exception{
+    String path="/same-second";
+    String tag=sendAs("PUT",path,"AAAABBBB",aliceAuth).headers().firstValue("ETag").orElseThrow();
+    String restore="/history/"+tag.replace("\"","")+"/restore?href=/team/dav"+path;
+    String second="2025-01-02 03:04:05";
+    String stamp="UPDATE public.file_versions SET created_at=?::timestamptz WHERE owner_id=?";
+    jdbc.update(stamp,second+".100+00",alice);
+    var first=sendAs("GET",path,"",aliceAuth,"Range","bytes=0-3");
+    assertThat(first.statusCode()).isEqualTo(206);
+    assertThat(first.body()).isEqualTo("AAAA");
+    String date=first.headers().firstValue("Last-Modified").orElseThrow();
+    for(boolean restoring:List.of(false,true)){
+      var change=restoring?retention("POST",restore):sendAs("PUT",path,"CCCCDDDD",aliceAuth);
+      assertThat(change.statusCode()).isEqualTo(204);
+      String current=change.headers().firstValue("ETag").orElseThrow();
+      jdbc.update(stamp,second+".900+00",alice);
+      for(String gate:List.of(date,"not-a-date","W/"+current,tag)){
+        var read=sendAs("GET",path,"",aliceAuth,"Range","bytes=4-7","If-Range",gate);
+        assertThat(read.statusCode()).isEqualTo(200);
+        assertThat(read.headers().firstValue("Last-Modified")).contains(date);
+        assertThat(read.headers().firstValue("Content-Range")).isEmpty();
+        assertThat(read.headers().firstValue("ETag")).contains(current);
+        assertThat(read.body()).isEqualTo(restoring?"AAAABBBB":"CCCCDDDD");
+      }
+      var resumed=sendAs("GET",path,"",aliceAuth,"Range","BYTES=4-99999999999999999999999","If-Range",current);
+      assertThat(resumed.statusCode()).isEqualTo(206);
+      assertThat(resumed.headers().firstValue("Content-Range")).contains("bytes 4-7/8");
+      assertThat(resumed.body()).isEqualTo(restoring?"BBBB":"DDDD");
+      assertThat(sendAs("GET",path,"",aliceAuth,"If-None-Match",current,"Range","bytes=8-").statusCode()).isEqualTo(304);
+      assertThat(sendAs("GET",path,"",aliceAuth,"If-Range",date,"Range","bytes=8-").statusCode()).isEqualTo(200);
+      assertThat(sendAs("GET",path,"",aliceAuth,"Range","items=1-2").statusCode()).isEqualTo(200);
+      tag=current;
+    }
+  }
   private String grantFolder(String name,boolean writable)throws Exception{
     String grant="<acl xmlns='DAV:'><ace><principal><href>/team/api/v1/principals/"+bob
         +"/</href></principal><grant><privilege><read/></privilege>"

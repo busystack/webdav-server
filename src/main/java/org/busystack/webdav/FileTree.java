@@ -28,6 +28,16 @@ class FileTree {
     String etag(){return version==null?null:"\""+version+"\"";}
     String token(){return "urn:busystack:files:"+id+":"+revision;}
   }
+  // Preserve a descendant's own URL and error through the transaction rollback.
+  static final class MemberFailure extends RuntimeException {
+    final String href;
+    final DavException failure;
+    MemberFailure(String href,DavException failure){
+      super(failure);
+      this.href=href;
+      this.failure=failure;
+    }
+  }
   record Target(Node parent,Node node,String name){}
   record Ticket(UUID object, UUID parent,UUID node,UUID version){}
   record Publication(boolean created,String tag){}
@@ -171,9 +181,15 @@ class FileTree {
     var inputs=Collections.list(r.getHeaders("If"));
     Set<String> tokens=Set.of();
     if(!inputs.isEmpty()){
-      var condition=DavIf.parse(String.join(" ",inputs),href(path,node!=null&&node.folder()),this::path);
+      if(inputs.size()!=1)throw new DavException(400,null);
+      var condition=DavIf.parse(inputs.getFirst(),href(path,node!=null&&node.folder()),this::path);
       if(!condition.matchesStates(target->{
-        Node item=lookup(root,target).node();
+        Node item;
+        try{item=lookup(root,target).node();}
+        catch(DavException missing){
+          if(missing.status()!=409)throw missing;
+          return DavIf.ResourceState.ABSENT;
+        }
         if(item==null)return DavIf.ResourceState.ABSENT;
         var states=new HashSet<String>();
         locks(item).forEach(lock->states.add(lock.uri()));
@@ -194,12 +210,13 @@ class FileTree {
   private void requireTokens(Node node,Set<String> tokens) {
     var active=locks(node);
     if(!active.isEmpty()&&active.stream().noneMatch(lock->tokens.contains(lock.uri())&&lock.holder().equals(client())))
-      throw new DavException(423,d("lock-token-submitted"));
+      throw new DavException(423,d("lock-token-submitted"),rootHref(node.id()),null);
   }
 
   private void checkPublication(Node root,Target target,List<String> path,HttpServletRequest r) {
     if(target.parent()==null||r.getRequestURI().endsWith("/")||target.node()!=null&&target.node().folder())
       throw new DavException(409,null);
+    checkPath(path,false);
     var tokens=evaluate(root,path,r,target.node(),true);
     requireTokens(target.node()==null?target.parent():target.node(),tokens);
   }
@@ -402,6 +419,7 @@ class FileTree {
       var tokens=evaluate(root,path,r,target.node(),true);
       if(target.node()!=null)throw new DavException(405,d("resource-must-be-null"));
       requireTokens(target.parent(),tokens);
+      checkPath(path,true);
       var id=create(owner,target,true);
       if(!properties.isEmpty()){
         var label=properties.get(d("displayname"));
@@ -434,9 +452,12 @@ class FileTree {
               UNION ALL SELECT n.id FROM public.file_nodes n JOIN subtree s ON n.parent_id=s.id WHERE n.deleted_at IS NULL
             )
             SELECT DISTINCT l.root_id FROM public.file_locks l JOIN subtree s ON s.id=l.root_id
-            WHERE l.expires_at>now()
+            WHERE l.expires_at>clock_timestamp() ORDER BY l.root_id
             """,UUID.class,node.id());
-        for(var id:active)requireTokens(db.queryForObject(SELECT+" n.id=?",this::row,id),tokens);
+        for(var id:active){
+          try{requireTokens(db.queryForObject(SELECT+" n.id=?",this::row,id),tokens);}
+          catch(DavException failure){throw new MemberFailure(rootHref(id),failure);}
+        }
       }
   }
 
@@ -489,7 +510,7 @@ class FileTree {
       if(move)requireTreeTokens(from,tokens);
       if(target.node()!=null)remove(target,tokens);
       if(move){
-        if(node.folder())verifyDepth(node,dest);
+        verifyDepth(node,dest,true);
         releaseTreeLocks(node);
         db.update("UPDATE public.file_nodes SET parent_id=?,name=? WHERE id=?",
             target.parent().id(),target.name(),node.id());
@@ -502,18 +523,28 @@ class FileTree {
     });
   }
 
-  private void verifyDepth(Node source,List<String> path){
-    if(path.size()>128||href(path,source.folder()).length()>8192)throw new DavException(414,null);
+  private void verifyDepth(Node source,List<String> path,boolean transfer){
+    checkPath(path,source.folder());
     if(source.folder())for(var child:childrenOf(source)){
       var nested=new ArrayList<>(path);nested.add(child.name());
-      verifyDepth(child,nested);
+      try{verifyDepth(child,nested,transfer);}
+      catch(DavException failure){
+        if(!transfer)throw failure;
+        throw new MemberFailure(href(nested,child.folder()),failure);
+      }
     }
+  }
+
+  private void checkPath(List<String> path,boolean folder){
+    if(path.size()>128||URI.create(href(path,folder)).getRawPath().length()>8192)
+      throw new DavException(414,null);
+    if(access.anchor()!=null)access.checkOwnerPath(path,folder);
   }
 
   // Copying a revision adds a durable reference to one immutable published object.
   // Charge its logical length independently, even when physical bytes are shared.
   private void copy(UUID owner,Node source,Target target,boolean descend,List<String> path){
-    if(path.size()>128||href(path,source.folder()).length()>8192)throw new DavException(414,null);
+    checkPath(path,source.folder());
     var id=create(owner,target,source.folder());
     db.update("UPDATE public.file_nodes SET dead=?,label=(SELECT label FROM public.file_nodes WHERE id=?) WHERE id=?",
         source.dead(),source.id(),id);
@@ -529,7 +560,8 @@ class FileTree {
       var parent=db.queryForObject(SELECT+" n.id=?",this::row,id);
       for(var child:childrenOf(source)){
         var nested=new ArrayList<>(path);nested.add(child.name());
-        copy(owner,child,new Target(parent,null,child.name()),true,nested);
+        try{copy(owner,child,new Target(parent,null,child.name()),true,nested);}
+        catch(DavException failure){throw new MemberFailure(href(nested,child.folder()),failure);}
       }
     }
     change(target.parent(),target.name(),id,version);
@@ -636,13 +668,24 @@ class FileTree {
 
   void unlock(UUID owner,List<String> path,HttpServletRequest r) {
     tx.executeWithoutResult(status->{
-      var node=lookup(root(owner),path).node();
+      var root=root(owner);
+      var node=lookup(root,path).node();
       String header=r.getHeader("Lock-Token");
-      if(header==null||!header.startsWith("<")||!header.endsWith(">"))throw new DavException(400,null);
+      if(Collections.list(r.getHeaders("Lock-Token")).size()!=1||!header.startsWith("<")||!header.endsWith(">"))
+        throw new DavException(400,null);
+      try{
+        if(!URI.create(header.substring(1,header.length()-1)).isAbsolute())throw new DavException(400,null);
+      }catch(IllegalArgumentException malformed){throw new DavException(400,null);}
+      evaluate(root,path,r,node,true);
       var lock=locks(node).stream().filter(l->header.equals("<"+l.uri()+">")).findFirst()
           .orElseThrow(()->new DavException(409,d("lock-token-matches-request-uri")));
-      if(db.update("DELETE FROM public.file_locks WHERE holder=? AND token=?",access.user(owner),lock.token())!=1)
-        throw new DavException(403,null);
+      // The protected owner ACE includes DAV:unlock. A recipient may only
+      // release their own lock, even when the mount is still writable.
+      UUID actor=access.user(owner);
+      if(!actor.equals(owner)&&!actor.equals(lock.holder()))
+        throw DavAcl.denied(href(path,node.folder()),"unlock");
+      if(db.update("DELETE FROM public.file_locks WHERE token=? AND expires_at>clock_timestamp()",lock.token())!=1)
+        throw new DavException(409,d("lock-token-matches-request-uri"));
     });
   }
   private static final String PAGE="urn:busystack:files-page:";
@@ -789,7 +832,7 @@ class FileTree {
       requireTokens(target.parent(),evaluate(root,path,request,null,true));
       db.update("UPDATE public.file_nodes SET deleted_at=NULL WHERE id=?",id);
       var restored=lookup(root,path);
-      verifyDepth(restored.node(),path);
+      verifyDepth(restored.node(),path,false);
       if(deleted.folder())change(target.parent(),target.name(),id,null);
       else restoreVersion(owner,restored,restored.node().version());
       return href(path,deleted.folder());

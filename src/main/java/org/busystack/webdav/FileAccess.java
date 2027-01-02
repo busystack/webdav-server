@@ -8,6 +8,7 @@ import java.util.*;
 import javax.xml.namespace.QName;
 import org.busystack.dav.config.DeploymentProperties;
 import org.busystack.dav.identity.PrincipalDirectory;
+import org.busystack.dav.http.DavUris;
 import org.busystack.dav.protocol.*;
 import org.busystack.dav.protocol.DavAcl.Privilege;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -25,6 +26,7 @@ class FileAccess {
   private final HttpServletRequest request;
   private final String shares;
   private UUID actor,anchor,epoch;
+  private int anchorDepth,anchorLength;
   private boolean writable;
   private PrincipalDirectory directory;
 
@@ -79,9 +81,25 @@ class FileAccess {
     if(epoch!=null&&!epoch.equals(locked.getFirst()))throw new DavException(412,null);
     epoch=locked.getFirst();
     writable=access.getFirst();
+    // A mount may be moved between the two transactions of a PUT.
+    // Measure its owner-relative path again under the current owner lock.
+    var parts=db.queryForList("""
+        WITH RECURSIVE ancestors AS (
+          SELECT parent_id,name FROM public.file_nodes WHERE id=?
+          UNION ALL SELECT n.parent_id,n.name FROM public.file_nodes n JOIN ancestors a ON n.id=a.parent_id
+        ) SELECT name FROM ancestors WHERE parent_id IS NOT NULL
+        """,String.class,anchor);
+    anchorDepth=parts.size();
+    anchorLength=URI.create(deployment.davRoot()).getRawPath().length()+
+        parts.stream().mapToInt(segment->DavUris.encode(segment).length()+1).sum();
     if(request.getMethod().equals("ACL"))throw DavAcl.denied(base(),"write-acl");
-    if(!writable&&!Set.of("PROPFIND","REPORT","HEAD","GET","SEARCH","OPTIONS").contains(request.getMethod()))
+    if(!writable&&!Set.of("PROPFIND","REPORT","HEAD","GET","SEARCH","OPTIONS","UNLOCK").contains(request.getMethod()))
       throw DavAcl.denied(base(),"write");
+  }
+
+  void checkOwnerPath(List<String> path,boolean folder){
+    int length=anchorLength+path.stream().mapToInt(segment->DavUris.encode(segment).length()+1).sum();
+    if(anchorDepth+path.size()>128||length-(folder?0:1)>8192)throw new DavException(414,null);
   }
 
   PrincipalDirectory directory(UUID owner) {
@@ -132,12 +150,13 @@ class FileAccess {
         new Privilege("read-current-user-privilege-set","Read your privileges",true),
         new Privilege("read-acl","Read visible access entries",true));
     var props=new Privilege("write-properties","Change writable properties",true);
-    if(!folder)return new Privilege("all","All file privileges",true,read,
+    var unlock=new Privilege("unlock","Remove locks held by others",false);
+    if(!folder)return new Privilege("all","All file privileges",false,read,unlock,
         new Privilege("write","Edit files",false,props,new Privilege("write-content","Replace content",true)));
-    return new Privilege("all","All folder privileges",true,read,
+    return new Privilege("all","All folder privileges",false,read,unlock,
         new Privilege("write","Modify folder contents",false,props,
             new Privilege("bind","Create members",true),new Privilege("unbind","Remove members",true)),
-        new Privilege("write-acl","Manage sharing",true));
+        new Privilege("write-acl","Manage sharing",false));
   }
 
   record Grant(UUID root,UUID target,boolean write){}
@@ -167,15 +186,13 @@ class FileAccess {
 
   void properties(Element props,QName key,UUID owner,FileTree.Node node,
       java.util.function.Function<UUID,String> path){
-    var effective=new LinkedHashSet<>(List.of(d("read"),d("read-acl"),d("read-current-user-privilege-set")));
-    if(anchor==null||writable){
-      effective.add(d("write"));
-      effective.add(d("write-properties"));
-      if(node.folder())effective.addAll(List.of(d("bind"),d("unbind")));
-      else effective.add(d("write-content"));
-    }
+    // Abstract children explain the coarse grants. They cannot appear as
+    // individual privileges in an ACE or current-user-privilege-set.
+    var effective=new LinkedHashSet<>(List.of(d("read")));
+    if(anchor==null||writable)effective.add(d("write"));
     if(anchor==null){
       effective.add(d("all"));
+      effective.add(d("unlock"));
       if(node.folder())effective.add(d("write-acl"));
     }
     var directory=directory(owner);
