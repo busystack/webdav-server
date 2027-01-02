@@ -539,17 +539,23 @@ class FileTreeIT {
   void cleanupCannotRetireAWriterWaitingForItsFirstFullBlock()throws Exception{
     for(boolean tus:List.of(false,true)){
       var session=tus?upload("late",5):"";
-      var request=tus?HttpRequest.newBuilder(URI.create("https://127.0.0.1:"+port+"/team/api/v1/uploads"+session))
-          .header("Authorization",aliceAuth).header("Tus-Resumable","1.0.0")
-          .header("Upload-Offset","0").header("Content-Type","application/offset+octet-stream")
-          :request("/late",aliceAuth);
-      var pipe=new java.io.PipedInputStream();
-      var body=HttpRequest.BodyPublishers.ofInputStream(()->pipe);
-      CompletableFuture<HttpResponse<String>> pending;
+      // Flush exactly four bytes under a five-byte Content-Length. A fresh
+      // HttpClient connection can buffer a publisher until the next chunk.
       UUID key;
-      try(var output=new java.io.PipedOutputStream(pipe)){
-        pending=http.sendAsync(request.method(tus?"PATCH":"PUT",body).build(),HttpResponse.BodyHandlers.ofString());
-        output.write("part".getBytes(StandardCharsets.UTF_8));
+      var tls=org.busystack.dav.testing.TestTls.instance().context();
+      try(var socket=(javax.net.ssl.SSLSocket)tls.getSocketFactory().createSocket("127.0.0.1",port)){
+        var parameters=socket.getSSLParameters();
+        parameters.setEndpointIdentificationAlgorithm("HTTPS");
+        socket.setSSLParameters(parameters);
+        socket.setSoTimeout(30000);
+        socket.startHandshake();
+        var output=socket.getOutputStream();
+        String start=tus?"PATCH /team/api/v1/uploads"+session:"PUT /team/dav/late";
+        String type=tus?"application/offset+octet-stream":"application/octet-stream";
+        String headers=start+" HTTP/1.1\r\nHost: 127.0.0.1:"+port+"\r\nAuthorization: "+aliceAuth
+            +"\r\nContent-Length: 5\r\nContent-Type: "+type+"\r\nConnection: close\r\n"
+            +(tus?"Tus-Resumable: 1.0.0\r\nUpload-Offset: 0\r\n":"")+"\r\n";
+        output.write((headers+"part").getBytes(StandardCharsets.US_ASCII));
         output.flush();
         // The body remains shorter than a single S3 block. A committed write lease
         // precedes all storage effects, even if a different process runs cleanup.
@@ -557,8 +563,8 @@ class FileTreeIT {
             SELECT o.id FROM public.file_objects o JOIN public.file_downloads d ON d.object_id=o.id
             WHERE o.owner_id=? AND o.state='STAGING' AND o.bytes=?
             """;
-        int bytes=tus?0:4;
-        for(int i=0;i<300 && !pending.isDone() &&
+        int bytes=tus?0:5;
+        for(int i=0;i<300 &&
             jdbc.queryForList(active,UUID.class,alice,bytes).isEmpty();i++)Thread.sleep(50);
         key=jdbc.queryForObject(active,UUID.class,alice,bytes);
         assertThat(jdbc.update("""
@@ -567,10 +573,12 @@ class FileTreeIT {
             """,alice)).isEqualTo(tus?2:1);
         service.cleanup();
         assertThat(jdbc.queryForObject(active,UUID.class,alice,bytes)).isEqualTo(key);
-        assertThat(pending).isNotDone();
         output.write(42);
+        output.flush();
+        var response=new java.io.BufferedReader(new java.io.InputStreamReader(socket.getInputStream(),
+            StandardCharsets.ISO_8859_1));
+        assertThat(response.readLine()).startsWith(tus?"HTTP/1.1 404 ":"HTTP/1.1 409 ");
       }
-      assertThat(pending.get(30,java.util.concurrent.TimeUnit.SECONDS).statusCode()).isEqualTo(tus?404:409);
       if(tus)assertThat(api("HEAD",session,"").statusCode()).isEqualTo(404);
       assertThat(sendAs("GET","/late","",aliceAuth).statusCode()).isEqualTo(404);
       assertThat(jdbc.queryForObject("SELECT used=0 AND reserved=0 FROM public.file_quota WHERE owner_id=?",
